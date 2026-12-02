@@ -1,0 +1,12 @@
+{
+  "name": "didthework",
+  "description": "didthework: a score on each thing you produce with AI.",
+  "owner": { "name": "Karl Wirth" },
+  "plugins": [
+    {
+      "name": "didthework",
+      "source": "./",
+      "description": "Score your contribution to a doc or commit and attach a didthework score line."
+    }
+  ]
+}

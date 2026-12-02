@@ -1,0 +1,190 @@
+# didthework plugin for Claude Code and Codex
+
+This plugin scores your contribution to a document or a code commit you made with Claude Code or Codex, and it attaches a short score line whose link carries the scores, signed by didthework, so anyone can check them in a browser:
+
+```
+didthework · Karl Wirth · Thinking 4 · Writing 1 · Understanding 3 · Final · https://didthework.com/v#eyJ2IjoxLCJrZXki…
+Did-The-Work: Karl Wirth · Thinking 3 · Building 2 · Understanding 4 · Draft
+Did-The-Work-Proof: https://didthework.com/v#eyJ2IjoxLCJrZXki…
+```
+
+Scoring runs on your machine, on your own Claude or ChatGPT plan. Conversation text and artifact text never leave the machine, and the only things sent are the stamp payload (your name, who-did-what items without summaries, measured character counts, counts of rounds and sessions, SHA-256 hashes of the artifact, live chain heads) and the live records (salted hashes, never text). didthework computes the scores, signs the mark and keeps nothing about the stamp. Your stamps, trends and targets live only in `~/.didthework` (back them up with `dtw export`). On a Mac, `dtw keychain` moves your token into the Keychain. You then sign the stamp with a passkey on didthework.com, where you pick Sketch, Draft or Final and tick the key claims you stand behind.
+
+## Install
+
+From a shell (this repository is also a one-plugin marketplace):
+
+```bash
+claude plugin marketplace add Lakestead/didthework
+claude plugin install didthework@didthework
+```
+
+Start a new session, then run `/didthework:dtw register your-handle`. The full guide is at https://didthework.com/docs/getting-started/install/.
+
+From a local checkout, pass the folder path in place of `Lakestead/didthework`, or run one session without installing: `claude --plugin-dir /path/to/plugin`.
+
+The plugin needs Node 24 and no npm packages, and you can check the manifest with `claude plugin validate .`.
+
+## Codex
+
+The same folder is a Codex plugin (`.codex-plugin/plugin.json`) and a Codex marketplace (Codex reads `.claude-plugin/marketplace.json`). It was tested with Codex CLI 0.163.
+
+```bash
+codex plugin marketplace add Lakestead/didthework
+codex plugin add didthework@didthework
+```
+
+Then open `/hooks` in Codex once and trust the didthework hooks (Codex skips hooks it has not been told to trust), and start a new session. In Codex the commands are `$dtw stamp plan.md`, `$dtw status` and so on, the same subcommands as `/didthework:dtw` below.
+
+What differs from Claude Code:
+
+- **Hooks.** Codex loads the same `hooks/hooks.json`. Its file-edit tool is `apply_patch`, which can change several files in one call, so the hook writes one file record per file, with the call id suffixed by the file's rank among the call's paths (sorted) when there is more than one. The Codex reader names each file's edit the same way.
+- **Transcripts.** `scripts/lib/codex.mjs` reads Codex rollouts (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, older ones `.jsonl.zst`) into the same records as Claude Code transcripts. A new file becomes a Write; an edit becomes an Edit or MultiEdit whose old and new strings are each hunk's context plus removed lines and context plus added lines. Shell commands become Bash, and MCP calls become `mcp__server__tool`. Text in the user turn that the person did not type (AGENTS.md, environment context) is not in the rollout's user-message items and is never counted.
+- **Pre-edit content.** Claude Code records a file's content before each edit and Codex does not, so the hook keeps a copy of each file Codex edits, as it is right after the edit, in `~/.didthework/live/files/<session>/<tool id>` (this machine only, like Claude Code's own file history). Undoing the edit's exact diff on that copy gives the content just before it, which shows hand edits made between AI edits. Without the copy (sessions from before the plugin was installed), a hand edit between two Codex edits counts as unknown.
+- **Scorer.** Codex plugins cannot ship subagents, so `scripts/codex-score.mjs <INDEX.md>` runs the same scorer prompt in a separate `codex exec` with `--ephemeral` (no saved session), hooks off and `project_doc_max_bytes=0` (no AGENTS.md), and it writes only in the run folder. It prints `MODEL=<id>` (from `-m`, else the model in `~/.codex/config.toml`) for `finalize --model`.
+- **Sandbox.** `dtw` writes to `~/.didthework`, reads `~/.claude` and `~/.codex`, and calls didthework.com, so in Codex its commands need permission to leave the sandbox. The hooks run outside the sandbox.
+- **Not covered yet:** the Codex IDE extension (no plugin support there), Codex cloud tasks, and Codex subagent threads, which are separate rollouts: their edits are found, but their live records are not checked against a parent session.
+
+## Use
+
+In Claude Code:
+
+| Command | What it does |
+|---|---|
+| `/didthework:dtw register karl` | Claims a handle, saves it to `~/.didthework/config.json` (mode 600) and saves the token in the Keychain on a Mac, or in the same file elsewhere |
+| `/didthework:dtw name "Karl Wirth"` | The name shown on your stamps, badge and score lines (kept on your computer, sent with each stamp, frozen on each stamp when it is made) |
+| `/didthework:dtw sign <id>` | Opens the sign page, signing you in and carrying the key claims in the link's `#` fragment |
+| `/didthework:dtw line <id>` | Rewrites the doc's score line, or prints the commit trailer, with the current status |
+| `/didthework:dtw mark <id> [--format text\|markdown\|html\|slack]` | Prints the signed mark for the agent to place in a Google Doc, a Slack message, a pull request or an email through connections you already have |
+| `/didthework:dtw live on\|off` | Turns the live recording hooks on or off (they are on by default once you register) |
+| `/didthework:dtw stamp plan.md` | Finds the sessions that edited `plan.md`, shows the evidence size in tokens and asks before it runs the scorer subagent, then shows the scores as a dry run and, on your OK, saves the stamp on your computer and appends the score line to the end of the file (replacing an earlier one) |
+| `/didthework:dtw stamp --commit [sha]` | Does the same for a commit (HEAD by default), prints the two `Did-The-Work` trailer lines, offers `git commit --amend --trailer ...`, and saves the README badge as `.didthework/badge.svg` |
+| `/didthework:dtw stamp --pr <n>` | Scores every commit in a pull request like one commit over the combined patch (this needs the GitHub CLI, and `--range base..head` works without it) |
+| `/didthework:dtw stamp <app link>` | Scores work that lives in an outside app (Google Docs, Sheets, Slides, Drive files, Microsoft 365 files, Slack messages) and was written through connector tools, and the agent exports the current text with the connector and passes it in |
+| `/didthework:dtw stamp report.docx` | Scores a local Word, Excel or PowerPoint file written by scripts, and dtw extracts the text itself |
+| `/didthework:dtw targets set plan 4 2` | Sets your own target for a kind of work, kept on your computer |
+| `/didthework:dtw trends` | Opens a page built on your computer with your stamps, trends and targets, and nothing is sent or fetched |
+| `/didthework:dtw migrate` | Copies stamps made before 0.11.0 to your computer and deletes them from didthework |
+| `/didthework:dtw export [file]` | Backs up your stamps, name and targets (no token) to your Desktop; `dtw import <file>` restores it |
+| `/didthework:dtw nudge on\|off` | Turns the doc nudge on or off |
+| `/didthework:dtw status` | Shows your handle, name, live recording (events sent and queued) and recent local records |
+| `/didthework:dtw rotate` | Makes a new token, signs out every browser and stops old sign-in links from working, so run it if a sign-in link or your token may have got out |
+| `/didthework:dtw open` | Prints the `/login#t=<token>` sign-in link to your account page, where you add passkeys (it contains your token, so do not share it) |
+
+When you ask Claude to commit, the `stamp-on-commit` skill makes the commit and then asks once whether to stamp it. When Claude finishes a document for you (or rewrites most of one), the `stamp-on-doc` skill asks once whether to score it; say no and it stops asking for that session. Neither skill stamps on its own.
+
+The doc nudge backs up `stamp-on-doc` so the offer does not depend on the agent remembering. `scripts/nudge.mjs` runs on `PostToolUse` (Write, Edit, MultiEdit) and `Stop` in Claude Code. It counts the characters written to each document and, at the end of a turn, reminds the agent to offer scoring when a doc crossed the bar: created with at least 800 characters, or at least max(1,500, 40% of the file) written since the last reminder. It skips code, hidden folders, temp folders, memory and instruction files (`CLAUDE.md`, `README.md`, `SKILL.md` and similar) and mockups; stays quiet when the agent already mentioned didthework that turn; and stops after 2 reminders per session. The reminder tells the agent to say nothing if the person already declined. Only character counts and paths are kept, in `~/.didthework/nudge/`, and nothing is sent. Turn it off with `dtw nudge off`.
+
+Scores cannot be edited. If something is wrong (an idea you had before the session, a misread), go back to a session, state it with its substance, and stamp again; a re-stamp of the same doc sets `replaces` automatically and your local records link the versions.
+
+## The CLI
+
+The skill drives `scripts/dtw.mjs`, and you can also run it directly:
+
+```bash
+node scripts/dtw.mjs prepare <file> [--label TEXT] [--work-kind KIND] [--session ID ...] [--no-related] [--folder DIR ...] [--with-sources]
+node scripts/dtw.mjs prepare --commit [SHA] [--session ID ...] [--no-related]
+node scripts/dtw.mjs prepare --pr <N|URL> | --range <BASE>..<HEAD>
+node scripts/dtw.mjs prepare <app link or id> [--type gdoc|gsheet|gslides|gdrive|m365|slack] --text <export file>
+node scripts/dtw.mjs finalize <run-id> <scorer-output.json> --dry-run   # prints the payload, sends nothing, changes nothing
+node scripts/dtw.mjs finalize <run-id> <scorer-output.json> [--replaces ID | --no-replaces] [--model ID]
+node scripts/dtw.mjs register <handle> | name "Full Name" | sign <id> [--print] [--wait [s]] | line <id> | mark <id> [--format f] | live on|off|flush | nudge on|off | targets [set k t d] | trends | status | open | rotate | keychain | migrate | export [file] | import <file> | summary <run-id> <file>
+```
+
+`finalize` also takes `--no-live` (skip the live check and claim Self-scored).
+
+Environment:
+
+- `DTW_API` is the API base, `https://didthework.com` by default. Point it at a local site (`DTW_API=http://127.0.0.1:8787`) to test.
+- `DTW_HOME` is the state folder, `~/.didthework` by default (`config.json`, `work/<run-id>/`, `records/`).
+- `DTW_CLAUDE_PROJECTS` is the transcripts folder, `~/.claude/projects` by default, and dtw only reads it.
+- `DTW_CODEX_SESSIONS` is the Codex rollouts folder, `$CODEX_HOME/sessions` or `~/.codex/sessions` by default, and dtw only reads it.
+- `DTW_LIVE=0` makes the hooks do nothing, the same as `dtw live off`.
+
+## Live recording (hooks)
+
+`hooks/hooks.json` runs `scripts/hook.mjs` on SessionStart, UserPromptSubmit, Stop and PostToolUse (Write, Edit, MultiEdit, NotebookEdit and connector `mcp__*` tools; `apply_patch` in Codex). Each event appends one record to `~/.didthework/live/<session_id>.jsonl`: `{seq, type, t, sha256, prev_hash, ref, path, h}`, where `sha256` is an HMAC-SHA256 of the content keyed by a random local salt (`live/salt`), `ref` is the tool_use id for file events, `path` is the salted hash of the file path, and `h` chains the record to the previous one. No text is stored. A detached `scripts/live-send.mjs` posts unsent records to `/api/live`; if the network is down they wait for the next hook or `dtw live flush`. The hook prints nothing, always exits 0, takes about 25 to 35 ms (mostly node start-up), and does nothing if you are not registered or turned it off.
+
+At finalize, each producing session's transcript is compared with its live log (code in `scripts/lib/livecheck.mjs`). If all match, the stamp claims Recorded Live and the site checks it holds the same chain head and count, received on time. Otherwise the stamp is Self-scored and says why.
+
+## How it works
+
+1. **Find the producing sessions.** Claude Code saves every session as JSONL under `~/.claude/projects/`. For a doc, these are the sessions whose Write/Edit/MultiEdit/NotebookEdit calls (including subagents') changed that absolute path, plus sessions with a shell command that writes it (see below) unless content evidence shows the command changed nothing. Reads and mentions do not count. For a commit, they are the sessions with a cwd inside the repo that changed one of the commit's files the same way between the previous commit's time and this commit's time (+2 minutes).
+1. **Find related sessions.** These are sessions in the same project folders that never changed the artifact but where a person message names it (file name or path; repo-relative path for commits) or the AI read it (Read tool, or a shell command naming its path), between 30 days before the first producing edit and the last one. They add thinking that happened elsewhere, such as a brainstorm before the writing session. `--no-related` turns discovery off; `--session <id>` (repeatable) adds a session by id. Related sessions contribute person messages, AI text, subagent reports and relayed text to the evidence, marked `(related session, no edits)`. They count toward Thinking items, rounds and `counts.sessions`, never toward Drafting or Editing.
+2. **Build the evidence** (`~/.didthework/work/<run-id>/`). The evidence is a numbered, time-ordered list of events: the person's messages verbatim; AI text; compact notes of tool actions (file names and sizes, search queries, URLs, shell commands; never tool output); subagent reports; text relayed from other AI sessions. For docs, each producing session's evidence is cut after its last edit of the doc (later records still feed the version tracking). Large histories are split into ordered chunks of about 80k characters; above about 600k characters, long AI texts are shortened (head and tail kept), and person messages are always kept whole. The run folder also holds `artifact.txt` (the doc, or the commit patch) and `events.json`.
+3. **Score.** The `didthework:scorer` subagent reads only the evidence and writes `scorer-output.json`: direction, insights, questions and research items, each with who it is credited to, a weight 1 to 3, a turning-point flag, a summary and an exact quote from a named event; plus a classification of each person message (redirect, new idea, challenge, change request, approval, info) with round and key-round flags. The prompt is in [agents/scorer.md](agents/scorer.md); its SHA-256 goes into the payload as `scorer.prompt_hash`.
+4. **Finalize.** Code checks every quote, measures drafting and editing, computes the scores with the contract arithmetic, hashes the artifact, builds the payload, submits it (or prints it with `--dry-run`), saves a local record in `~/.didthework/records/`, and writes the score line or prints the trailer. The site recomputes the scores from the payload, signs the mark and keeps nothing; it never takes scores from the client.
+
+### What counts as the person's message
+
+Only text the person typed or pasted counts, and these are removed before anything else: system reminders, tool results, slash-command wrappers (the typed `/command args` is kept), local command output, task notifications, skill bodies and other `isMeta` records, compaction summaries, subagent prompts, upper-case host blocks such as Nimbalyst's `NIMBALYST_SYSTEM_MESSAGE`, `ACTIVE_DOCUMENT`, `SELECTED_TEXT`, `DOCUMENT_DIFF`, and harness turns such as `[System: ...]`, `[Child Session Update]`. Prompts another AI session sent into the session (Nimbalyst `spawn_session` / `send_prompt`, `SendMessage`, "From the parent session", handoffs) are labeled AI RELAYED and count as AI. In a batch of queued messages, only the ones labeled `(user)` are the person's. Answers to an AI-shown form keep what the person typed or picked.
+
+### Quote checks (finalize)
+
+An item is dropped, and reported, if its event does not exist, its quote is not found verbatim in that event (whitespace, curly quotes and dashes are forgiven, nothing else), the event was said by the other party, or a 30+ character quote already appears in an earlier message from the other party (credit goes to whoever put the substance into the record first). Weight must be 1 to 3; summaries are cut to 160 characters.
+
+### Scores
+
+The scores are implemented in `scripts/lib/score.mjs`, and the site recomputes the same numbers with the same integer arithmetic:
+
+- Thinking shares are weighted person / (person + ai) over direction, insights and questions items. Research is the count of research items by each side, and drafting and editing are measured in characters.
+- Bands are >=0.90 -> 5, >=0.70 -> 4, >=0.50 -> 3, >=0.30 -> 2, >=0.10 -> 1, else 0. When there is nothing to split, the score is null, shown as "n/a" and left out of the headline.
+- Understanding (the third headline, since 0.7.0) is how much of the finished work the record shows the person grasps. The scorer lists evidence for each key claim; `verifyUnderstanding` (`scripts/lib/verify.mjs`) checks every quote and sets a level per claim: 0 not shown, 1 asked about it, 2 engaged (followed up on the answer, put a wrong reading right, supplied the claim, or decided it by picking an option in a form), 3 demonstrated (after the AI stated it: restated it correctly, caught an error, corrected the AI, or changed its substance; edited it by hand in the artifact; or supplied the claim and came back to it in a later message). Key claims are the ideas that carry the work, not incidental build details. Evidence comes from chat messages, answers to forms (`scripts/lib/forms.mjs`: AskUserQuestion and PromptForUserInput answers are person events, with picked options kept apart from typed text) and hand edits of the artifact (shown to the scorer as PERSON EDIT events), in producing and related sessions. The score is the points over 3 a claim, banded 90/70/50/30 -> 5/4/3/2, and any evidence gives 1 while none gives "n/a". No evidence is never a low score, because reading without asking leaves no record. One chat message supports at most 2 claims, and "explain this" supports none. Only the levels are sent; claims and quotes stay on the machine.
+- Summary at stamp time (optional): when Understanding is low, the skill offers one prompt, "say in your own words what it says". `dtw summary <run-id> <file>` saves the person's text, the fixed `summary-judge` agent names the key claims it states correctly, and `verifySummary` checks each quote (in the summary verbatim, not copied from the artifact, the claim or the AI). An accepted claim becomes Engaged and never more, and your trends page marks the claims shown that way. There is no quiz, and the summary is not in Codex yet.
+- Headline Thinking and Writing/Building are the mean of the non-null detail scores, rounded half up, and they are never combined.
+- The doc hash is the SHA-256 hex of the text after CRLF -> LF, with score lines (`didthework · ...`, `<!-- didthework`) removed, trailing whitespace stripped and blank edge lines trimmed, so the score line never changes the hash.
+- The commit hash is the SHA-256 of the raw output of `git diff-tree -p --root --no-commit-id --no-color --no-ext-diff --no-textconv --no-renames --full-index --src-prefix=a/ --dst-prefix=b/ <sha>`, every output option pinned so git config cannot change it. The commit message is not part of it, so amending the message to add the trailer keeps the hash (the sha in `artifact_ref` becomes the pre-amend sha).
+
+## What is measured and what is approximate
+
+The scorer, a model whose output code checks but which is still a judgment, decides the direction, insights, questions and research items and which messages were rounds and key rounds.
+
+Code measures everything else, with these approximations:
+
+- **Word granularity.** Text is split into tokens (runs of letters and digits, and single punctuation marks); whitespace is never counted. Versions are compared line by line, then token by token inside each changed block, so rewording one word counts only that word (old plus new characters). Blocks over about 4 million token pairs fall back to comparing line against line in order. A line that disappears and reappears unchanged elsewhere in the same change is a move: it keeps its author and counts once.
+- **File versions come from the transcript, not live capture.** Versions are rebuilt from Write content, Edit/MultiEdit applied to the last known content (or to the pre-edit content Claude Code sometimes records), full-file Read results, Claude Code file-history snapshots when present, and shell heredoc writes whose content is in the command (`cat > f <<EOF`). Changes made outside the agent are only seen when a later observation, or the final file, differs from what we last knew.
+- **Person editing** is made up of such outside changes. After an AI shell command that writes (or may write) the file, a change seen before the person's next message (for example a Read right after the command) is the AI's, and only later differences go to the person. If the person spoke before any observation, the change cannot be split and is reported as unknown, not AI. The final file is always treated as seen after the session. Unknown is shown locally and not sent.
+- **Artifacts in outside apps** (`scripts/lib/connector.mjs`). One rule for every MCP server, with no per-vendor tool list: a connector call whose input names the artifact's id is a write, unless the tool's name says it reads (get, read, list, search, inspect, export, download, copy, ...) or it only changes metadata (name, trash, folder, sharing, comments). A call whose result names the id when its input does not, and whose name does not say it reads, created it; a copy's source is followed back, and edits to the source made before the copy count (the copy chain). Failed calls are not edits. The CLI cannot reach outside apps, so the agent exports the current text (a plain-text, .docx, .xlsx or .pptx download) and passes it with `--text`; that text is hashed. Google Docs, Sheets, Slides and Microsoft 365 edits are made by position, so versions cannot be rebuilt. Since 0.13.0 Drafting is measured from where each word of the exported text came from (`scripts/lib/appwriting.mjs`): text an agent call carried in is AI, unless the person typed it in a message first; text seen arriving between two agent reads, or after the last read with no agent change since, is the person's; the rest is unknown and not sent. Runs of 5 words are matched without case, and shorter strings only whole and with 8 or more characters. Since 0.13.1 a short fact the person dictated is theirs too: a run of 2 to 4 words (or one word with a digit) that the person was the first to write anywhere in the record, then carried in by the agent, credited once. When less than half of the text can be traced, Writing stays n/a. Editing is not measured in these apps. A Slack message is measured, because each version is the full text the tool sent. A hand edit is shown to the scorer when two reads of the artifact's text by the same tool differ and no agent call that may change it ran between them; a change made by an agent this machine has no transcript of (the claude.ai web app, another computer) would be taken for a hand edit. Since 0.12.0 the hooks record a salted hash of every connector call's tool name and input (a `tool` record; never the result or any text), so a stamp is Recorded Live when every connector call that created or changed the artifact matches its record and the sessions pass the usual checks. Sessions from before 0.12.0 have no `tool` records, so their stamps stay Self-scored. Edits typed by hand in the app are not hooked, the same as hand edits of a local file. Nothing is written into the app; the agent offers to place the mark (`dtw mark`).
+- **Office files** (`scripts/lib/office.mjs`, no dependencies). Text is extracted from .docx (body paragraphs; headers and footers left out), .xlsx (per sheet, each non-empty cell with its formula and value) and .pptx (slide text in order). The agent writes these with scripts, so a successful shell command counts as producing when it names the file and may write it, or runs a script this session wrote whose text names the file. Writing is n/a, the stamp is Self-scored, and no score line is written into the file.
+- **Pull requests.** The commits from the merge base to the head are scored like one commit. The patch from base to head (same pinned options as a commit's patch) is hashed, `artifact_ref` is the head commit, the window runs from the merge base's time to the head's, and the description goes to the scorer with the patch. Re-stamping the same PR replaces the earlier stamp.
+- **Nimbalyst wiki edits count as edits.** `applyCollabDocEdit` and `readCollabDoc` name a page by id; the file comes from the tool's result. The live hook does not record them, and a difference seen after one is never credited to the person.
+- **Shell writes are read statically** (`scripts/lib/shell.mjs`), not executed. It understands quoting, heredocs, `cd`, `VAR=value`, redirects, `tee`, `sed -i`/`perl -i`, `cp`/`mv`/`install`/`rsync`/`ln` destinations, `rm`/`truncate`, `git checkout`/`restore` of named paths, `--write` formatters, and inline python/node/ruby/perl scripts that open a path for writing (a literal, or a variable assigned a literal, including a `for p in [...]` list; a variable assigned several literals may have written any of them, and a write through a function parameter makes the script opaque). A file named only inside text written to another file does not count. Scripts it cannot read (`python tool.py`) or writes to computed paths (`os.path.join(...)`) are opaque: they never make a session producing, but if they name the file, a following change is treated as described above. A shell write that content evidence shows changed nothing (identical content just before and after) does not make the session producing.
+- **Pasted text.** New AI-written text whose line (20+ characters), or run of new words (15+ characters of letters and digits), appears in an earlier person message from a producing session is credited to the person. Common short phrases can match by chance.
+- **First version.** Doc: the content before the first recorded change if the file already existed (its origin is unknown unless a line matches a person message), otherwise the first recorded write. Commit: per file, the first recorded change in the window. Drafting = characters of first-version tokens that survive to the final artifact (for a commit, in the lines it adds; pre-existing code is excluded). Editing = characters added plus removed by every later change, by who made it. A rewrite the person asked for but the AI performed is AI editing; the asking is scored under Thinking.
+- **Unknown** origin is shown locally and not sent; the site only gets person and ai.
+- **Rounds** are the scorer's classification, confirmed by code only if the AI edited the artifact after the message and before the person's next message in the same session. Shell writes of the artifact count as edits. In related sessions there are no edits, so a message counts as a round only when the scorer also marks it key (it produced a listed item).
+- **Earlier sessions are offered, not assumed.** For a document, `prepare` lists Claude Code sessions that wrote a document the producing sessions read (with the Read tool or a shell command), or that edited a file under a `--folder` the person named, including the same folder and file name at an old location. They are added only with `--session <id>` or `--with-sources`. Sessions with no person message are not listed. Not covered: Codex sessions, commits and pull requests, and sessions whose transcripts are no longer on disk.
+- **Session finding.** Related sessions are found only in the producing sessions' project folders, only by name or path mention or a read, and only from 30 days before the first edit; a brainstorm that never names the file needs `--session <id>`. A common file name (README.md) can pull in unrelated sessions from the same project; use `--no-related` and `--session` then. A commit's window starts at the previous commit, so uncommitted work from before it is missed. Child sessions started by another AI session are treated as relayed only when the spawning call is found in the transcripts.
+- **Model label.** `scorer.model` is what the scorer reports about itself or what `--model` gives, and otherwise it is "unknown".
+
+## Files
+
+```
+.claude-plugin/plugin.json        plugin manifest
+.claude-plugin/marketplace.json   one-plugin local marketplace (source "./"), also read by Codex
+.codex-plugin/plugin.json         Codex plugin manifest (skills from codex-skills/, hooks from hooks/hooks.json)
+codex-skills/dtw/SKILL.md         $dtw orchestration in Codex
+agents/scorer.md                  the fixed scoring prompt (subagent didthework:scorer)
+agents/summary-judge.md           the fixed judge for the optional summary at stamp time
+skills/dtw/SKILL.md               /didthework:dtw orchestration (user-invoked only)
+skills/stamp-on-commit/SKILL.md   offer to stamp when asked to commit
+skills/stamp-on-doc/SKILL.md      offer to score a doc once it is finished
+scripts/nudge.mjs                 doc nudge hook (reminds the agent to offer scoring)
+hooks/hooks.json                  live recording hooks
+scripts/hook.mjs                  the hook (hashes only, silent, never fails)
+scripts/live-send.mjs             background sender for live records
+scripts/dtw.mjs                   CLI
+scripts/codex-score.mjs           runs the scorer in a separate codex exec (Codex has no plugin subagents)
+scripts/lib/*.mjs                 transcript parsing (codex.mjs for Codex rollouts), shell-write analysis, session finding, evidence, measures, quote checks, scores, git, API; connector.mjs (artifacts in outside apps), office.mjs (Office file text)
+test/                             node --test suite and synthetic JSONL fixtures
+```
+
+## Tests
+
+```bash
+node --test 'test/*.test.mjs'
+```
+
+## License
+
+Source-available, all rights reserved. See [LICENSE](LICENSE). You can read the code to check what the plugin records and sends, and you can run it with didthework.com.

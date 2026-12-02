@@ -1,0 +1,29 @@
+didthework plugin
+Copyright (c) 2026 Lakestead Group LLC. All rights reserved. Patent pending.
+
+This source code is published so that anyone can read it and check what the
+plugin records, scores and sends. Publishing it does not make it open source.
+
+Lakestead Group LLC grants you a personal, non-exclusive, non-transferable,
+revocable license to install and run this plugin, unmodified, with Claude Code,
+Codex or another agent that loads it, for use with the didthework service at
+didthework.com. You may read the source to review how it works.
+
+You may not, without written permission from Lakestead Group LLC:
+
+1. copy, modify, translate or create derivative works of this code, except for
+   the copies an agent makes when it installs and runs the plugin;
+2. distribute, sublicense, sell or publish this code or any part of it; or
+3. use this code, or any part of it, with a service other than didthework.com.
+
+This license does not grant any rights under any patent or patent application,
+or any right to use the didthework name or marks.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL LAKESTEAD GROUP
+LLC BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Questions about licensing: https://didthework.com

@@ -1,0 +1,2 @@
+{"type":"assistant","sessionId":"p1","timestamp":"2026-03-01T09:00:00.000Z","message":{"id":"x","role":"assistant","content":[{"type":"tool_use","id":"p1t","name":"mcp__nimbalyst-host__spawn_session","input":{"title":"child","prompt":"Port the garden plan to the community plot document and keep the watering schedule exactly as it is."}}]}}
+{"type":"assistant","sessionId":"p1","timestamp":"2026-03-01T09:00:01.000Z","message":{"id":"y","role":"assistant","content":[{"type":"tool_use","id":"p2t","name":"Bash","input":{"command":"ls"}}]}}

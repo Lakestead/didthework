@@ -1,0 +1,566 @@
+// Finds the Claude Code and Codex sessions that produced an artifact. Read-only on
+// ~/.claude/projects and ~/.codex/sessions.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { loadSession, editedPath, wikiReadPath, parentSessionOf, shellTouch, relayPromptsFrom, RELAY_NEEDLES } from './transcript.mjs';
+import { allRollouts, codexSessionsDir, isCodexRollout, readRolloutBytes, rolloutById, rolloutMayTouch } from './codex.mjs';
+import { classify, sameTypeRef, resultFailed, unwrapResult, isTextRead } from './connector.mjs';
+import { isOfficeFile } from './office.mjs';
+
+export function projectsDir() {
+  return process.env.DTW_CLAUDE_PROJECTS || path.join(os.homedir(), '.claude', 'projects');
+}
+
+function realish(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+// All transcript files (main and subagent) under the projects dir.
+function allTranscripts(root) {
+  const out = [];
+  const walk = (dir, depth) => {
+    let ents = [];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory() && depth < 3 && e.name !== 'tool-results' && e.name !== 'memory') walk(p, depth + 1);
+      else if (e.isFile() && e.name.endsWith('.jsonl')) out.push(p);
+    }
+  };
+  walk(root, 0);
+  return out;
+}
+
+// Which transcript files contain each needle (raw bytes). A plain Node byte scan: about 3
+// seconds for 6 GB of transcripts here, where BSD grep took 35. `minMtime` skips files last
+// written before that time. Codex rollouts can be filtered further: `codex.minMtime` skips older
+// ones, and `codex.check(bytes)` must accept a rollout that contains a needle.
+function scan(files, needles, minMtime = 0, codex = {}) {
+  const bufs = needles.map((n) => Buffer.from(n, 'utf8'));
+  const hits = needles.map(() => []);
+  for (const f of files) {
+    const isCodex = isCodexRollout(f);
+    const floor = Math.max(minMtime, isCodex ? codex.minMtime || 0 : 0);
+    if (floor) {
+      try {
+        if (fs.statSync(f).mtimeMs < floor) continue;
+      } catch {
+        continue;
+      }
+    }
+    const b = readBytes(f);
+    if (!b) continue;
+    const found = bufs.map((n) => b.includes(n));
+    if (isCodex && codex.check && found.some(Boolean) && !codex.check(b)) continue;
+    found.forEach((hit, i) => {
+      if (hit) hits[i].push(f);
+    });
+  }
+  return hits;
+}
+
+const jsonEnc = (s) => JSON.stringify(s).slice(1, -1);
+
+// A transcript's bytes (Codex rollouts may be zstd-compressed). null when unreadable.
+function readBytes(f) {
+  if (isCodexRollout(f)) return readRolloutBytes(f);
+  try {
+    return fs.readFileSync(f);
+  } catch {
+    return null;
+  }
+}
+
+// Claude Code transcripts plus Codex rollouts.
+function allSessionFiles() {
+  return [...allTranscripts(projectsDir()), ...allRollouts(codexSessionsDir())];
+}
+
+// Candidate session files for `needles`, and the prompts AI sessions sent into other sessions
+// (so a "user" turn that is really a relayed AI prompt is not taken for the person's words).
+// A relay into a session is sent by a session that was still being written after the receiving
+// session began, so only transcripts modified since the earliest candidate began are scanned.
+function candidatesAndRelays(needles, codex = {}) {
+  const all = allSessionFiles();
+  const cands = new Set(scan(all, needles.map(jsonEnc), 0, codex).flat());
+  let start = Infinity;
+  for (const f of sessionFilesFor(cands)) {
+    try {
+      const st = fs.statSync(f);
+      start = Math.min(start, st.birthtimeMs || st.ctimeMs);
+    } catch {
+      // gone
+    }
+  }
+  if (!Number.isFinite(start)) return { cands, relayPrompts: new Set() };
+  // The relay markers are Claude Code tool calls, so only Claude Code transcripts can hold them.
+  const relayFiles = scan(all.filter((f) => !isCodexRollout(f)), RELAY_NEEDLES, start - 3_600_000).flat();
+  return { cands, relayPrompts: relayPromptsFrom([...new Set(relayFiles)]) };
+}
+
+function sessionFilesFor(candidates) {
+  const set = new Set();
+  for (const f of candidates) {
+    const parent = parentSessionOf(f);
+    if (fs.existsSync(parent)) set.add(parent);
+  }
+  return [...set].sort();
+}
+
+function sameFile(a, b) {
+  return a === b || realish(a) === realish(b);
+}
+
+
+function summarize(s, touches, role = 'producing') {
+  const shell = touches.filter((r) => r.name === 'Bash').length;
+  return { ...s, role, touches: touches.length, shellTouches: shell, firstTouch: touches[0].t, lastTouch: touches[touches.length - 1].t };
+}
+
+// Content of `absPath` that a record shows, if any: full Read result, pre-edit originalFile,
+// file-history snapshot.
+export function observedContent(r, absPath, uses) {
+  if (r.kind === 'snapshot' && r.path === absPath) {
+    try {
+      return fs.readFileSync(r.backup, 'utf8');
+    } catch {
+      return undefined;
+    }
+  }
+  if (r.kind !== 'tool_result' || !r.result) return undefined;
+  const use = uses.get(r.id);
+  if (!use) return undefined;
+  if (use.name === 'Read' && r.result.file && path.resolve(r.result.file.filePath || use.input?.file_path || '') === absPath) {
+    const f = r.result.file;
+    const full = (f.startLine ?? 1) <= 1 && (!f.totalLines || f.numLines >= f.totalLines);
+    return full && typeof f.content === 'string' ? f.content : undefined;
+  }
+  if (editedPath(use) && path.resolve(editedPath(use)) === absPath && typeof r.result.originalFile === 'string') return r.result.originalFile;
+  return undefined;
+}
+
+// A shell write counts as producing unless content evidence shows it changed nothing: the file
+// content observed just before and just after the command (in the same session) is identical.
+// Without evidence on both sides, the write evidence alone counts.
+function confirmedShellWrites(s, absPath, shellRecs) {
+  const uses = new Map(s.records.filter((r) => r.kind === 'tool_use').map((r) => [r.id, r]));
+  const obs = [];
+  s.records.forEach((r, i) => {
+    const c = observedContent(r, absPath, uses);
+    if (c !== undefined) obs.push({ i, c });
+  });
+  const norm = (x) => x.replace(/\r\n/g, '\n').replace(/\s+$/gm, '');
+  return shellRecs.filter((rec) => {
+    const tw = shellTouch(rec, absPath)?.write;
+    const idx = s.records.indexOf(rec);
+    const before = [...obs].reverse().find((o) => o.i < idx);
+    if (tw && typeof tw.content === 'string' && !tw.append) return !before || norm(before.c) !== norm(tw.content);
+    const after = obs.find((o) => o.i > idx);
+    if (before && after) return norm(before.c) !== norm(after.c);
+    return true;
+  });
+}
+
+function producingTouches(s, absList) {
+  const tool = [];
+  const shell = [];
+  for (const r of s.records) {
+    const p = editedPath(r);
+    if (p) {
+      if (absList.some((a) => sameFile(p, a))) tool.push(r);
+      continue;
+    }
+    if (r.kind === 'tool_use' && r.name === 'Bash' && absList.some((a) => shellTouch(r, a)?.write)) shell.push(r);
+  }
+  return { tool, shell };
+}
+
+// Office files (.docx, .xlsx, .pptx) cannot be written with the file tools: the agent writes them
+// with scripts. A successful shell command counts as producing when it names the file and runs
+// something that may write it, or runs a script that this session wrote and whose text names the
+// file. Reads (unzip -l, ls) are not writes.
+function officeTouches(s, absList) {
+  const base = path.basename(absList[0]);
+  const scripts = new Set();
+  for (const r of s.records) {
+    if (r.kind === 'tool_use' && r.name === 'Write' && typeof r.input?.content === 'string' && r.input.content.includes(base)) scripts.add(path.basename(r.input.file_path || ''));
+  }
+  scripts.delete('');
+  const failed = new Set(s.records.filter((r) => r.kind === 'tool_result' && r.isError).map((r) => r.id));
+  const out = [];
+  for (const r of s.records) {
+    if (r.kind !== 'tool_use' || r.name !== 'Bash' || failed.has(r.id)) continue;
+    const cmd = String(r.input?.command || '');
+    const st = absList.map((a) => shellTouch(r, a)).find(Boolean);
+    if (st && (st.write || st.maybe)) out.push(r);
+    else if ([...scripts].some((sc) => cmd.includes(sc))) out.push(r);
+  }
+  return out;
+}
+
+// Sessions whose Write/Edit/MultiEdit/NotebookEdit calls (including subagents') touched
+// `docPath`, plus sessions with a shell command that writes it (shell.mjs) and is not contradicted
+// by content evidence. Reads and mentions do not count.
+export function findDocSessions(docPath) {
+  const abs = path.resolve(docPath);
+  const office = isOfficeFile(abs);
+  const real = realish(abs);
+  const absList = real !== abs ? [abs, real] : [abs];
+  // Prefilter on the file name: shell edits often name the file relative to a `cd`.
+  // Codex sessions that only mention the name (very common for names like plan.md) are skipped
+  // before the full parse: one of their edits or shell commands must name the file.
+  const { cands, relayPrompts } = candidatesAndRelays([path.basename(abs)], office ? {} : { check: (b) => rolloutMayTouch(b, path.basename(abs)) });
+  const out = [];
+  for (const sf of sessionFilesFor(cands)) {
+    const s = loadSession(sf, { relayPrompts });
+    const { tool, shell } = producingTouches(s, absList);
+    const ok = office ? officeTouches(s, absList) : absList.flatMap((a) => confirmedShellWrites(s, a, shell));
+    const touches = [...new Set([...tool, ...ok])].sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
+    if (touches.length) out.push({ ...summarize(s, touches), ...(office ? { touchIds: touches.map((r) => r.id) } : {}) });
+  }
+  out.relayPrompts = relayPrompts;
+  return sortByFirst(out);
+}
+
+function sortByFirst(list) {
+  const extra = list.relayPrompts;
+  const sorted = list.sort((a, b) => Date.parse(a.firstTouch || 0) - Date.parse(b.firstTouch || 0));
+  sorted.relayPrompts = extra;
+  return sorted;
+}
+
+// Sessions with cwd inside `repoRoot`, active between `fromMs` and `toMs`, that changed any of
+// `files` (absolute paths) inside that window, with file tools or shell writes.
+export function findCommitSessions(repoRoot, files, fromMs, toMs) {
+  const rootReal = realish(repoRoot);
+  const inside = (p) => {
+    if (!p) return false;
+    const r = realish(p);
+    return r === rootReal || r.startsWith(rootReal + path.sep) || p === repoRoot || p.startsWith(repoRoot + path.sep);
+  };
+  // A Codex session last written before the window cannot have changed anything in it.
+  const { cands, relayPrompts } = candidatesAndRelays([...new Set([repoRoot, rootReal])], { minMtime: fromMs });
+  const absList = [...new Set(files.flatMap((f) => [path.resolve(f), realish(f)]))];
+  const out = [];
+  for (const sf of sessionFilesFor(cands)) {
+    const s = loadSession(sf, { relayPrompts });
+    if (!s.records.some((r) => inside(r.cwd)) && !inside(s.cwd)) continue;
+    const inWin = (r) => {
+      const t = r.t ? Date.parse(r.t) : NaN;
+      return t >= fromMs && t <= toMs;
+    };
+    const { tool, shell } = producingTouches(s, absList);
+    const ok = new Set(absList.flatMap((a) => confirmedShellWrites(s, a, shell.filter((r) => shellTouch(r, a)?.write))));
+    const touches = [...tool, ...shell.filter((r) => ok.has(r))].filter(inWin).sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
+    if (touches.length) out.push(summarize(s, touches));
+  }
+  out.relayPrompts = relayPrompts;
+  return sortByFirst(out);
+}
+
+// ---------- related sessions ----------
+
+// A session file by id, anywhere under the projects dir.
+export function sessionFileById(id) {
+  const root = projectsDir();
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    dirs = [];
+  }
+  for (const d of dirs) {
+    const f = path.join(root, d, `${id}.jsonl`);
+    if (fs.existsSync(f)) return f;
+  }
+  return rolloutById(id);
+}
+
+// Sessions that shaped the artifact without changing it: in the same project folders as the
+// producing sessions, a PERSON message names the artifact (`names`: basename, path, repo-relative
+// path) or the AI read it (`paths`), at a time within [from, to]. Producing sessions excluded.
+export function findRelatedSessions({ producing, names, paths, from, to, relayPrompts = null, extraHit = null }) {
+  const exclude = new Set(producing.map((s) => s.file));
+  const dirs = [...new Set(producing.map((s) => path.dirname(s.file)))];
+  const files = [];
+  for (const d of dirs) {
+    let ents = [];
+    try {
+      ents = fs.readdirSync(d);
+    } catch {
+      continue;
+    }
+    for (const e of ents) if (e.endsWith('.jsonl') || isCodexRollout(e)) files.push(path.join(d, e));
+  }
+  const needles = [...new Set([...names, ...paths.map((p) => path.basename(p))])].map((n) => Buffer.from(jsonEnc(n)));
+  const out = [];
+  for (const f of files) {
+    if (exclude.has(f)) continue;
+    try {
+      if (fs.statSync(f).mtimeMs < from) continue;
+      const b = readBytes(f);
+      if (!b || !needles.some((n) => b.includes(n))) continue;
+    } catch {
+      continue;
+    }
+    const s = loadSession(f, { relayPrompts });
+    const pathSet = new Set(paths);
+    const hits = s.records.filter((r) => {
+      const t = r.t ? Date.parse(r.t) : NaN;
+      if (!(t >= from && t <= to)) return false;
+      if (r.kind === 'person') return names.some((n) => r.text.includes(n));
+      if (extraHit && extraHit(r)) return true;
+      if (r.kind === 'tool_use' && r.name === 'Read') return pathSet.has(path.resolve(r.input?.file_path || ''));
+      if (wikiReadPath(r)) return pathSet.has(wikiReadPath(r));
+      if (r.kind === 'tool_use' && r.name === 'Bash' && typeof r.input?.command === 'string') {
+        // the AI looked at it through the shell (cat, grep, ...): the command names the path, or
+        // names the file in its directory
+        const cmd = r.input.command;
+        return paths.some((p) => cmd.includes(p) || (cmd.includes(path.basename(p)) && (cmd.includes(path.dirname(p)) || r.cwd === path.dirname(p))));
+      }
+      return false;
+    });
+    if (hits.length) out.push(summarize(s, hits, 'related'));
+  }
+  return sortByFirst(out);
+}
+
+// Load sessions named with --session as related sessions (ignored if already producing).
+export function explicitSessions(ids, producing, relayPrompts = null) {
+  const have = new Set(producing.map((s) => s.sessionId || path.basename(s.file).replace(/\.jsonl(\.zst)?$/, '')));
+  const out = [];
+  for (const id of ids) {
+    if (have.has(id)) continue;
+    const f = sessionFileById(id);
+    if (!f) throw new Error(`no session ${id} under ${projectsDir()} or ${codexSessionsDir()}`);
+    const s = loadSession(f, { relayPrompts });
+    const ts = s.records.map((r) => r.t).filter(Boolean);
+    out.push({ ...s, role: 'related', explicit: true, touches: 0, shellTouches: 0, firstTouch: ts[0], lastTouch: ts[ts.length - 1] });
+    have.add(id);
+  }
+  return out;
+}
+
+// ---------- earlier sessions worth offering ----------
+// Thinking often happens in sessions that never name the artifact: they wrote the plans and notes
+// the producing sessions later read. These are offered to the person, never added on their own
+// (December 1, 2026, Karl Wirth: the home page stamp missed six design sessions this way).
+
+const SOURCE_EXT = new Set(['.md', '.mdx', '.txt', '.rst', '.html', '.htm', '.docx']);
+// Hidden folders hold tool state (evidence packages, caches), never the person's documents.
+const SOURCE_SKIP_DIR = /[\\/](node_modules|memory|tool-results|\.[^\\/]+)[\\/]/;
+const SOURCE_SKIP_NAME = new Set(['CLAUDE.md', 'MEMORY.md', 'AGENTS.md', 'SKILL.md']);
+const GENERIC_DIR = new Set(['documents', 'downloads', 'projects', 'templates', 'resources', 'examples', 'articles', 'meetings', 'proposals', 'research', 'planning', 'personal']);
+
+function isSourceDoc(p, allowTemp = false) {
+  if (!path.isAbsolute(p) || !SOURCE_EXT.has(path.extname(p).toLowerCase())) return false;
+  if (SOURCE_SKIP_NAME.has(path.basename(p)) || SOURCE_SKIP_DIR.test(p)) return false;
+  if (allowTemp) return true;
+  const tmp = realish(os.tmpdir());
+  return !(p.startsWith(tmp + path.sep) || p.startsWith('/tmp/') || p.startsWith('/private/tmp/') || p.startsWith('/var/folders/'));
+}
+
+const DOC_NAME = /[\w.@%+ -]*[\w)]\.(?:md|mdx|txt|rst|html|htm|docx)\b/gi;
+
+// Document paths a shell command names: absolute paths (quoted or not), and document names
+// relative to the command's folder or to a folder the command names. Only files that exist count.
+function shellDocPaths(cmd, cwd) {
+  const out = new Set();
+  const dirs = new Set(cwd ? [cwd] : []);
+  const abs = [...cmd.matchAll(/["'](\/[^"'\n]+)["']/g), ...cmd.matchAll(/(?:^|[\s=(])(\/[^\s"'`<>|;&()]+)/g)].map((m) => m[1].replace(/[.,:]+$/, ''));
+  for (const p of abs) {
+    let st;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) dirs.add(p);
+    else out.add(p);
+  }
+  for (const m of cmd.matchAll(DOC_NAME)) {
+    const name = m[0].trim().split(/\s+/).pop();
+    if (!name || name.startsWith('/')) continue;
+    for (const d of dirs) {
+      const p = path.join(d, name);
+      if (fs.existsSync(p)) out.add(p);
+    }
+  }
+  return [...out];
+}
+
+// Documents the producing sessions read, with the Read tool or a shell command, most-read first.
+// The artifact itself, instruction and memory files, temp and hidden folders and code are left out.
+export function sourceFilesOf(producing, artifactPaths, { max = 60, allowTemp = false } = {}) {
+  const skip = new Set(artifactPaths.flatMap((a) => [a, realish(a)]));
+  const count = new Map();
+  const seen = new Map();
+  for (const s of producing) {
+    for (const r of s.records) {
+      if (r.kind !== 'tool_use') continue;
+      let paths = [];
+      if (r.name === 'Read' && typeof r.input?.file_path === 'string') paths = [path.resolve(r.input.file_path)];
+      else if (r.name === 'Bash' && typeof r.input?.command === 'string') {
+        const key = (r.cwd || '') + '\0' + r.input.command;
+        if (!seen.has(key)) seen.set(key, shellDocPaths(r.input.command, r.cwd));
+        paths = seen.get(key);
+      }
+      for (const p of paths) {
+        if (skip.has(p) || !isSourceDoc(p, allowTemp)) continue;
+        count.set(p, (count.get(p) || 0) + 1);
+      }
+    }
+  }
+  return [...count.entries()].sort((x, y) => y[1] - x[1]).slice(0, max).map(([p]) => p);
+}
+
+// Claude Code sessions, in any project, that edited one of the source documents or a file under
+// one of `folders` with the file tools, up to `before`. Sessions in `exclude` are left out.
+// Returns [{file, sessionId, firstTouch, lastTouch, edits, personMessages, files}] by date.
+export function findSourceSessions({ producing, artifactPaths, folders = [], before = Infinity, exclude = [], relayPrompts = null, maxLoad = 80, allowTemp = false }) {
+  const sources = new Set(sourceFilesOf(producing, artifactPaths, { allowTemp }));
+  const dirs = folders.map((f) => realish(path.resolve(f)));
+  if (!sources.size && !dirs.length) return [];
+  // One needle per folder keeps the byte scan fast: the folders of the source documents, plus
+  // the folders the person named.
+  const needleDirs = [...new Set([...[...sources].map((p) => path.dirname(p)), ...dirs])].slice(0, 24);
+  // A folder that was moved keeps its name: "<folder>/<file>" also matches a session that wrote
+  // the same file at the old location. Only for folder names distinctive enough to mean something.
+  const tails = new Set();
+  const tailOf = (p) => path.basename(path.dirname(p)) + path.sep + path.basename(p);
+  const distinctive = (d) => path.basename(d).length >= 8 && !GENERIC_DIR.has(path.basename(d).toLowerCase());
+  for (const p of sources) if (distinctive(path.dirname(p))) tails.add(tailOf(p));
+  for (const d of dirs.filter(distinctive)) {
+    try {
+      for (const e of fs.readdirSync(d).slice(0, 400)) if (SOURCE_EXT.has(path.extname(e).toLowerCase())) tails.add(path.basename(d) + path.sep + e);
+    } catch {
+      // unreadable folder: nothing to add
+    }
+  }
+  const movedNeedles = [...new Set([...tails].map((t) => path.sep + t.split(path.sep)[0] + path.sep))].slice(0, 12);
+  const needles = [...needleDirs.map((d) => d + path.sep), ...movedNeedles].map(jsonEnc);
+  const hits = scan(allTranscripts(projectsDir()), needles).flat();
+  const skip = new Set([...producing, ...exclude].map((s) => s.file));
+  const skipArtifact = new Set(artifactPaths.flatMap((a) => [a, realish(a)]));
+  const inFolder = (p) => dirs.some((d) => p.startsWith(d + path.sep));
+  const out = [];
+  // Many sessions only mention a folder in passing. Load the ones that name it most, so a busy
+  // folder does not push the sessions that worked in it past the limit.
+  const bufs = needles.map((n) => Buffer.from(n, 'utf8'));
+  const weight = (f) => {
+    const b = readBytes(f);
+    if (!b) return 0;
+    let n = 0;
+    for (const nd of bufs) for (let i = b.indexOf(nd); i !== -1 && n < 500; i = b.indexOf(nd, i + nd.length)) n++;
+    return n;
+  };
+  const ranked = sessionFilesFor(new Set(hits))
+    .filter((x) => !skip.has(x))
+    .map((f) => [f, weight(f)])
+    .sort((x, y) => y[1] - x[1])
+    .slice(0, maxLoad)
+    .map(([f]) => f);
+  for (const f of ranked) {
+    let s;
+    try {
+      s = loadSession(f, { relayPrompts });
+    } catch {
+      continue;
+    }
+    const wrote = (r) => {
+      const e = editedPath(r);
+      if (e) return path.resolve(e);
+      if (r.kind !== 'tool_use' || r.name !== 'Bash' || typeof r.input?.command !== 'string') return null;
+      // a shell write (heredoc, redirect, tee) of one of the source documents
+      for (const src of sources) if (r.input.command.includes(path.basename(src)) && shellTouch(r, src)?.write) return src;
+      return null;
+    };
+    const edits = [];
+    for (const r of s.records) {
+      const p = wrote(r);
+      if (!p || skipArtifact.has(p)) continue;
+      const t = r.t ? Date.parse(r.t) : NaN;
+      if ((sources.has(p) || inFolder(p) || inFolder(realish(p)) || tails.has(tailOf(p))) && !(t > before)) edits.push({ t: r.t, p });
+    }
+    const personMessages = s.records.filter((r) => r.kind === 'person').length;
+    // a session with no message from the person holds none of their thinking
+    if (!edits.length || !personMessages) continue;
+    out.push({
+      file: s.file,
+      sessionId: s.sessionId || path.basename(f, '.jsonl'),
+      firstTouch: edits[0].t,
+      lastTouch: edits[edits.length - 1].t,
+      edits: edits.length,
+      personMessages,
+      files: [...new Set(edits.map((e) => path.basename(e.p)))].slice(0, 4),
+    });
+  }
+  return out.sort((x, y) => Date.parse(x.firstTouch || 0) - Date.parse(y.firstTouch || 0));
+}
+
+// ---------- artifacts in outside apps (connector tools) ----------
+
+// Sessions whose connector (MCP) calls created or changed the artifact `ref` (connector.mjs),
+// following copies back to their source: a session that changed the source before the copy was
+// made produced text that is in the artifact. Returns the producing sessions plus, for the
+// evidence package:
+//   touches: Map tool_use id -> {member, role, source}   (writes and creations, within each
+//            member's window)
+//   reads:   Map tool_use id -> member                   (reads whose result is the text)
+//   invalidating: Map tool_use id -> member, calls that may change it (writes, creations, metadata)
+//   members: [{id, until, via}]                          (the artifact, then each source)
+export function findConnectorSessions(ref, { maxDepth = 6 } = {}) {
+  const members = [{ id: ref.id, until: Infinity, via: null }];
+  const touches = new Map();
+  const reads = new Map();
+  const invalidating = new Map();
+  const loaded = new Map();
+  const bySession = new Map();
+  let relayPrompts = new Set();
+  for (let k = 0; k < members.length && k <= maxDepth; k++) {
+    const m = members[k];
+    const mref = k === 0 ? ref : sameTypeRef(ref, m.id);
+    const cr = candidatesAndRelays(mref.needles);
+    for (const p of cr.relayPrompts) relayPrompts.add(p);
+    for (const sf of sessionFilesFor(cr.cands)) {
+      if (!loaded.has(sf)) loaded.set(sf, loadSession(sf, { relayPrompts: cr.relayPrompts }));
+      const s = loaded.get(sf);
+      const results = new Map(s.records.filter((r) => r.kind === 'tool_result').map((r) => [r.id, r]));
+      for (const r of s.records) {
+        if (r.kind !== 'tool_use') continue;
+        const res = results.get(r.id);
+        const c = classify(r, res ? unwrapResult(res.text) : '', mref);
+        if (!c.role) continue;
+        const t = r.t ? Date.parse(r.t) : NaN;
+        if (t > m.until) continue;
+        if (c.role === 'write' || c.role === 'create' || c.role === 'meta') invalidating.set(r.id, m.id);
+        if (c.role === 'read' && res && !resultFailed(res) && isTextRead(r)) reads.set(r.id, m.id);
+        if ((c.role === 'write' || c.role === 'create') && res && !resultFailed(res)) {
+          touches.set(r.id, { member: m.id, role: c.role, source: k > 0 });
+          if (!bySession.has(sf)) bySession.set(sf, []);
+          bySession.get(sf).push(r);
+          if (c.role === 'create' && c.parent && !members.some((x) => x.id === c.parent)) members.push({ id: c.parent, until: t, via: m.id });
+        }
+      }
+    }
+  }
+  const out = [];
+  for (const [sf, recs] of bySession) {
+    const s = loaded.get(sf);
+    const sorted = [...new Set(recs)].sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
+    out.push(summarize(s, sorted));
+  }
+  out.relayPrompts = relayPrompts;
+  const sessions = sortByFirst(out);
+  return { sessions, touches, reads, invalidating, members };
+}

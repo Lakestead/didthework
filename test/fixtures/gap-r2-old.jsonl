@@ -1,0 +1,2 @@
+{"sessionId":"sess-old","cwd":"__DIR__","type":"user","timestamp":"2026-01-01T08:00:00.000Z","message":{"role":"user","content":"some day I will write plan.md"}}
+{"sessionId":"sess-old","cwd":"__DIR__","type":"assistant","timestamp":"2026-01-01T08:00:05.000Z","message":{"id":"m2026-01-01T08:00:05.000Z","role":"assistant","model":"claude-test-1","content":[{"type":"text","text":"Sure."}]}}

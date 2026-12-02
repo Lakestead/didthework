@@ -1,0 +1,2 @@
+{"sessionId":"sess-elsewhere","cwd":"/elsewhere","type":"user","timestamp":"2026-03-10T09:30:00.000Z","message":{"role":"user","content":"plan.md should mention peppers"}}
+{"sessionId":"sess-elsewhere","cwd":"/elsewhere","type":"assistant","timestamp":"2026-03-10T09:30:05.000Z","message":{"id":"m2026-03-10T09:30:05.000Z","role":"assistant","model":"claude-test-1","content":[{"type":"text","text":"ok"}]}}

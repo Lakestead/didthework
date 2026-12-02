@@ -1,0 +1,19 @@
+{
+  "name": "didthework",
+  "version": "0.14.0",
+  "description": "Scores your contribution to each doc or commit you make with AI and attaches a short public score line linking to didthework.com. Conversation text stays on your machine.",
+  "author": { "name": "Karl Wirth" },
+  "homepage": "https://didthework.com",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": ["contribution", "attribution", "ai-disclosure", "codex"],
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "didthework",
+    "shortDescription": "A signed score on what you make with AI",
+    "longDescription": "Records each Codex session live on your machine, scores how much of the thinking and the writing behind a doc or commit was yours, and adds a score line you sign with a passkey on didthework.com. Only hashes and scores leave your machine.",
+    "developerName": "Karl Wirth",
+    "category": "Productivity",
+    "websiteURL": "https://didthework.com",
+    "defaultPrompt": ["$dtw stamp plan.md", "$dtw stamp --commit", "$dtw status"]
+  }
+}
