@@ -1,0 +1,368 @@
+// Live recording: a hash-chained log per Claude Code session, written by the hooks, sent to the
+// site in the background, and compared with the saved transcripts at finalize.
+//
+// Files under $DTW_HOME/live/ (never any text, only salted hashes):
+//   salt                 random 32-byte key for the content hashes (mode 600), made on first use
+//   <session>.jsonl      one record per line: {seq, type, t, sha256, prev_hash, ref, path, h}
+//   <session>.head       {"seq": n, "h": "..."} of the last record
+//   <session>.sent       last seq the site accepted
+//   <session>.gaps       one line per event a hook could not record
+//   <session>.lock/      short-lived lock while appending
+//   .sender.lock/        held by the background sender
+//
+// Only node built-ins and text.mjs are imported so the hooks start fast.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { classifyUserText, canonText } from './text.mjs';
+import { readConfig } from './api.mjs';
+
+export const ZERO_HASH = '0'.repeat(64);
+export const LIVE_TYPES = ['session_start', 'prompt', 'response', 'file', 'tool'];
+export const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+export const MAX_FILE_BYTES = 20 * 1024 * 1024;
+
+export const dtwHome = () => process.env.DTW_HOME || path.join(os.homedir(), '.didthework');
+export const liveDir = () => path.join(dtwHome(), 'live');
+const p = (sid, ext) => path.join(liveDir(), `${sid}${ext}`);
+
+export function readConfigQuiet() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dtwHome(), 'config.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// Recording is on when the person is registered and has not turned it off.
+export function liveEnabled(cfg = readConfigQuiet()) {
+  if (process.env.DTW_LIVE === '0') return false;
+  return !!(cfg && (cfg.token || cfg.secrets_in_keychain) && cfg.live !== false);
+}
+
+export function getSalt({ create = true } = {}) {
+  const f = path.join(liveDir(), 'salt');
+  try {
+    const s = fs.readFileSync(f, 'utf8').trim();
+    if (/^[0-9a-f]{64}$/.test(s)) return s;
+  } catch {
+    // none yet
+  }
+  if (!create) return null;
+  fs.mkdirSync(liveDir(), { recursive: true, mode: 0o700 });
+  const s = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(f, s + '\n', { mode: 0o600, flag: 'wx' });
+    return s;
+  } catch {
+    // another hook made it first
+    return fs.readFileSync(f, 'utf8').trim();
+  }
+}
+
+// Salted content hash (HMAC-SHA256 hex). The site never sees the salt, so it cannot test guesses
+// such as "ok" against a hash; the plugin, which has the salt, compares at finalize.
+export function contentHash(salt, data) {
+  return crypto.createHmac('sha256', Buffer.from(salt, 'hex')).update(typeof data === 'string' ? Buffer.from(data, 'utf8') : data).digest('hex');
+}
+
+const ATTACH = /\[(image|document) attached\]/g;
+
+// What a prompt is hashed as: the person's own text, cleaned the same way the transcript reader
+// cleans it, attachment markers removed, whitespace collapsed.
+export function promptCanon(text) {
+  return canonText(classifyUserText(String(text ?? '')).person.replace(ATTACH, ''));
+}
+// The same for a person message already cleaned by the transcript reader.
+export function personCanon(text) {
+  return canonText(String(text ?? '').replace(ATTACH, ''));
+}
+export const responseCanon = (text) => canonText(text);
+
+// What a connector (MCP) call is hashed as: JSON of [tool name, input] with object keys sorted at
+// every level, so the hook's tool_input and the transcript's tool_use input give the same bytes.
+// Only the request is hashed, never the result (a read's result can be the whole document).
+function sortedJson(v) {
+  if (Array.isArray(v)) return `[${v.map(sortedJson).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => `${JSON.stringify(k)}:${sortedJson(v[k])}`).join(',')}}`;
+  return JSON.stringify(v ?? null);
+}
+export const toolCanon = (name, input) => sortedJson([String(name || ''), input ?? {}]);
+export const isConnectorTool = (name) => /^mcp__/.test(String(name || ''));
+
+// Record hash: SHA-256 hex of JSON.stringify([seq, type, t, sha256, prev_hash, ref, path]).
+// Must match site/src/live.js.
+export function recordHash(r) {
+  return crypto.createHash('sha256').update(JSON.stringify([r.seq, r.type, r.t, r.sha256, r.prev_hash, r.ref || '', r.path || ''])).digest('hex');
+}
+
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withLock(dir, fn, { waitMs = 60, staleMs = 5000 } = {}) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      fs.mkdirSync(dir);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        if (Date.now() - fs.statSync(dir).mtimeMs > staleMs) {
+          fs.rmSync(dir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) return { locked: false };
+      sleepMs(3);
+    }
+  }
+  try {
+    return { locked: true, value: fn() };
+  } finally {
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+export function readHead(sid) {
+  try {
+    const h = JSON.parse(fs.readFileSync(p(sid, '.head'), 'utf8'));
+    if (Number.isInteger(h.seq) && typeof h.h === 'string') return h;
+  } catch {
+    // fall back to the log
+  }
+  const recs = readLog(sid);
+  const last = recs[recs.length - 1];
+  return last ? { seq: last.seq, h: last.h } : { seq: 0, h: ZERO_HASH };
+}
+
+export function readLog(sid) {
+  let raw;
+  try {
+    raw = fs.readFileSync(p(sid, '.jsonl'), 'utf8');
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+      out.push({ broken: true });
+    }
+  }
+  return out;
+}
+
+export function readSent(sid) {
+  try {
+    const n = Number(fs.readFileSync(p(sid, '.sent'), 'utf8').trim());
+    return Number.isInteger(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function writeSent(sid, n) {
+  fs.writeFileSync(p(sid, '.sent'), String(n) + '\n');
+}
+
+export function noteGap(sid, reason) {
+  try {
+    fs.mkdirSync(liveDir(), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(p(sid, '.gaps'), JSON.stringify({ t: new Date().toISOString(), reason }) + '\n');
+  } catch {
+    // nothing more we can do
+  }
+}
+
+// Append one record. Returns the record, or null when the lock could not be taken (noted as a gap).
+export function appendRecord(sid, { type, sha256, ref = '', pathHash = '' }, now = new Date()) {
+  if (!SESSION_ID_RE.test(sid)) return null;
+  fs.mkdirSync(liveDir(), { recursive: true, mode: 0o700 });
+  const res = withLock(p(sid, '.lock'), () => {
+    const head = readHead(sid);
+    const r = { seq: head.seq + 1, type, t: now.toISOString(), sha256, prev_hash: head.h, ref: ref || '', path: pathHash || '' };
+    r.h = recordHash(r);
+    fs.appendFileSync(p(sid, '.jsonl'), JSON.stringify(r) + '\n', { mode: 0o600 });
+    fs.writeFileSync(p(sid, '.head'), JSON.stringify({ seq: r.seq, h: r.h }));
+    return r;
+  });
+  if (!res.locked) {
+    noteGap(sid, `could not record a ${type} event`);
+    return null;
+  }
+  return res.value;
+}
+
+export function listSessions() {
+  try {
+    return fs.readdirSync(liveDir()).filter((f) => f.endsWith('.jsonl')).map((f) => f.slice(0, -6));
+  } catch {
+    return [];
+  }
+}
+
+export function readGaps(sid) {
+  try {
+    return fs.readFileSync(p(sid, '.gaps'), 'utf8').split('\n').filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+// Check a local chain: contiguous seq from 1, each prev_hash = previous h, each h recomputes.
+export function checkChain(recs) {
+  let prev = { seq: 0, h: ZERO_HASH };
+  for (const r of recs) {
+    if (r.broken) return { ok: false, reason: 'a live record is unreadable' };
+    if (r.seq !== prev.seq + 1) return { ok: false, reason: `the live record skips from ${prev.seq} to ${r.seq}` };
+    if (r.prev_hash !== prev.h || recordHash(r) !== r.h) return { ok: false, reason: `the live record breaks at ${r.seq}` };
+    prev = r;
+  }
+  return { ok: true, head: prev };
+}
+
+export function liveStats() {
+  const sessions = listSessions();
+  let total = 0;
+  let sent = 0;
+  let gaps = 0;
+  let last = null;
+  for (const sid of sessions) {
+    const h = readHead(sid);
+    total += h.seq;
+    sent += Math.min(readSent(sid), h.seq);
+    gaps += readGaps(sid);
+    try {
+      const m = fs.statSync(p(sid, '.jsonl')).mtime.toISOString();
+      if (!last || m > last) last = m;
+    } catch {
+      // gone
+    }
+  }
+  return { sessions: sessions.length, total, sent, queued: total - sent, gaps, last };
+}
+
+// ---------------- sending ----------------
+
+function apiBase() {
+  return (process.env.DTW_API || 'https://didthework.com').replace(/\/+$/, '');
+}
+
+async function postBatch(token, sid, records, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(apiBase() + '/api/live', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ session_id: sid, records }),
+      signal: ctl.signal,
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    return { status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Send every unsent record. Returns { sent, failed, errors }. Never throws.
+export async function flushLive({ timeoutMs = 5000, batch = 200 } = {}) {
+  const out = { sent: 0, failed: 0, errors: [] };
+  if (!liveEnabled(readConfigQuiet())) return out;
+  // The token may be in the Keychain; only the sender needs it, so hooks never touch the Keychain.
+  const cfg = readConfig();
+  if (!cfg?.token) return out;
+  for (const sid of listSessions()) {
+    try {
+      let sent = readSent(sid);
+      const head = readHead(sid);
+      let tries = 0;
+      while (sent < head.seq && tries++ < 50) {
+        const recs = readLog(sid).filter((r) => r.seq > sent).slice(0, batch);
+        if (!recs.length) break;
+        const r = await postBatch(cfg.token, sid, recs, timeoutMs);
+        if (r.status === 200 && Number.isInteger(r.data?.head)) {
+          out.sent += Math.max(0, r.data.head - sent);
+          sent = r.data.head;
+          writeSent(sid, sent);
+        } else if (r.status === 409 && Number.isInteger(r.data?.have) && r.data.have !== sent && r.data.have <= head.seq) {
+          sent = r.data.have; // the site has a different point; resend from there
+          writeSent(sid, sent);
+        } else {
+          out.failed++;
+          out.errors.push(`${sid}: ${r.status} ${r.data?.error || ''}`.trim());
+          break;
+        }
+      }
+    } catch (e) {
+      out.failed++;
+      out.errors.push(`${sid}: ${e.name === 'AbortError' ? 'timed out' : e.message}`);
+    }
+  }
+  return out;
+}
+
+// Run the sender in the background unless one is already running.
+export async function spawnSender(script) {
+  const lock = path.join(liveDir(), '.sender.lock');
+  try {
+    if (Date.now() - fs.statSync(lock).mtimeMs < 60_000) return false;
+  } catch {
+    // no sender running
+  }
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [script], { detached: true, stdio: 'ignore', env: process.env });
+  child.unref();
+  return true;
+}
+
+function anyUnsent() {
+  return listSessions().some((sid) => readSent(sid) < readHead(sid).seq);
+}
+
+// The background sender. Loops while new records keep arriving; checks once more after releasing
+// its lock, so a record appended while it was finishing is never left behind.
+export async function runSender() {
+  const lock = path.join(liveDir(), '.sender.lock');
+  for (let round = 0; round < 5; round++) {
+    try {
+      fs.mkdirSync(lock);
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs < 60_000) return;
+        fs.rmSync(lock, { recursive: true, force: true });
+        fs.mkdirSync(lock);
+      } catch {
+        return;
+      }
+    }
+    let r;
+    try {
+      r = await flushLive();
+    } finally {
+      try {
+        fs.rmdirSync(lock);
+      } catch {
+        // gone
+      }
+    }
+    if (!anyUnsent() || r.failed || r.sent === 0) return;
+  }
+}

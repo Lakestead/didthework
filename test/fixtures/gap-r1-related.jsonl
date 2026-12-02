@@ -1,0 +1,3 @@
+{"sessionId":"sess-related","cwd":"__DIR__","type":"user","timestamp":"2026-03-09T08:30:00.000Z","message":{"role":"user","content":"Before we write plan.md: I want it to focus on peppers. Water twice a week is my rule."}}
+{"sessionId":"sess-related","cwd":"__DIR__","type":"assistant","timestamp":"2026-03-09T08:30:05.000Z","message":{"id":"m2026-03-09T08:30:05.000Z","role":"assistant","model":"claude-test-1","content":[{"type":"text","text":"Noted. Peppers, watered twice a week."}]}}
+{"sessionId":"sess-related","cwd":"__DIR__","type":"assistant","timestamp":"2026-03-09T08:30:06.000Z","message":{"id":"m2026-03-09T08:30:06.000Z","role":"assistant","model":"claude-test-1","content":[{"type":"tool_use","id":"r1","name":"Bash","input":{"command":"ls"}}]}}
