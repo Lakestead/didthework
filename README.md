@@ -12,6 +12,14 @@ Scoring runs on your machine, on your own Claude or ChatGPT plan. Conversation t
 
 ## Install
 
+The easiest way is to ask your agent. In Claude Code or Codex, say:
+
+> Install the didthework plugin from github.com/Lakestead/didthework
+
+Then start a new session and run `/didthework:dtw setup` (in Codex, `$dtw setup`). It walks you through choosing a handle, setting your name and adding the passkey you sign with, and `/didthework:dtw help` shows how to use it. The plugin tells you when a new version is out, and `/didthework:dtw update` installs it.
+
+**For agents installing this plugin:** run the commands below for the app you are running in. Node 24 or later is required (`node --version`). After installing, tell the person to start a new session and run the setup command above.
+
 From a shell (this repository is also a one-plugin marketplace):
 
 ```bash
@@ -19,7 +27,7 @@ claude plugin marketplace add Lakestead/didthework
 claude plugin install didthework@didthework
 ```
 
-Start a new session, then run `/didthework:dtw register your-handle`. The full guide is at https://didthework.com/docs/getting-started/install/.
+Start a new session, then run `/didthework:dtw setup`. The full guide is at https://didthework.com/docs/getting-started/install/.
 
 From a local checkout, pass the folder path in place of `Lakestead/didthework`, or run one session without installing: `claude --plugin-dir /path/to/plugin`.
 
@@ -34,7 +42,7 @@ codex plugin marketplace add Lakestead/didthework
 codex plugin add didthework@didthework
 ```
 
-Then open `/hooks` in Codex once and trust the didthework hooks (Codex skips hooks it has not been told to trust), and start a new session. In Codex the commands are `$dtw stamp plan.md`, `$dtw status` and so on, the same subcommands as `/didthework:dtw` below.
+Then open `/hooks` in Codex once and trust the didthework hooks (Codex skips hooks it has not been told to trust), start a new session and run `$dtw setup`. In Codex the commands are `$dtw stamp plan.md`, `$dtw status` and so on, the same subcommands as `/didthework:dtw` below.
 
 What differs from Claude Code:
 
@@ -69,7 +77,10 @@ In Claude Code:
 | `/didthework:dtw nudge on\|off` | Turns the doc nudge on or off |
 | `/didthework:dtw status` | Shows your handle, name, live recording (events sent and queued) and recent local records |
 | `/didthework:dtw rotate` | Makes a new token, signs out every browser and stops old sign-in links from working, so run it if a sign-in link or your token may have got out |
-| `/didthework:dtw open` | Prints the `/login#t=<token>` sign-in link to your account page, where you add passkeys (it contains your token, so do not share it) |
+| `/didthework:dtw setup` | Walks you through registering, your name and a passkey, one step at a time. The plugin offers it once at the start of your first session. |
+| `/didthework:dtw help` | How to use didthework, in plain words |
+| `/didthework:dtw update` | Downloads the newest version from your download link and reinstalls it. The plugin offers it once when a new version is out. |
+| `/didthework:dtw open` | Prints a one-time sign-in link to your account page, where you add passkeys (it works once and expires in two minutes) |
 
 When you ask Claude to commit, the `stamp-on-commit` skill makes the commit and then asks once whether to stamp it. When Claude finishes a document for you (or rewrites most of one), the `stamp-on-doc` skill asks once whether to score it; say no and it stops asking for that session. Neither skill stamps on its own.
 

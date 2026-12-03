@@ -28,6 +28,10 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     req.on('end', () => {
       seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
       res.setHeader('content-type', 'application/json');
+      if (req.url === '/api/session/code') {
+        res.statusCode = 201;
+        return res.end(JSON.stringify({ code: 'CODE_once_1234567890abcdefghijklmnopqrstuvw', expires_in: 120 }));
+      }
       if (req.url === '/api/register') {
         res.statusCode = 201;
         return res.end(JSON.stringify({ handle: 'tester', token: 'tok_abc' }));
@@ -181,7 +185,8 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).name, 'Test Person');
     const sg = await run(['sign', 'x7Kq2m', '--print'], env);
     const link = sg.stdout.split('\n')[0];
-    const m = /^(.*)\/login#t=tok_abc&next=\/sign&k=TICKETbody\.TICKETmac&c=([A-Za-z0-9_-]+)&l=([A-Za-z0-9_-]+)$/.exec(link);
+    const m = /^(.*)\/login#s=CODE_once_1234567890abcdefghijklmnopqrstuvw&next=\/sign&k=TICKETbody\.TICKETmac&c=([A-Za-z0-9_-]+)&l=([A-Za-z0-9_-]+)&e=([A-Za-z0-9_-]{43})$/.exec(link);
+    assert.doesNotMatch(link, /tok_abc/, 'the token is never in a link');
     assert.ok(m, link);
     assert.deepEqual(JSON.parse(Buffer.from(m[2], 'base64url').toString('utf8')), ['Plant tomatoes in early May', 'Water twice a week']);
     assert.match(JSON.parse(Buffer.from(m[3], 'base64url').toString('utf8')), /garden/, 'the label rides in the fragment');
@@ -208,7 +213,7 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     assert.doesNotMatch(fin2.stdout, /"replaces"/, 'and never sent');
 
     const open = await run(['open'], env);
-    assert.equal(open.stdout.split('\n')[0], `${env.DTW_API}/login#t=tok_abc`);
+    assert.equal(open.stdout.split('\n')[0], `${env.DTW_API}/login#s=CODE_once_1234567890abcdefghijklmnopqrstuvw`);
 
     // signed: the record keeps the result; signing again is refused
     const signedRec = JSON.parse(fs.readFileSync(path.join(home, 'records', fs.readdirSync(path.join(home, 'records'))[0]), 'utf8'));
@@ -231,5 +236,21 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     assert.equal(seen.length, before2, 'targets and trends send and fetch nothing');
   } finally {
     server.close();
+  }
+});
+
+test('the CLI runs when started through a linked folder', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const pathm = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const real = fs.realpathSync(fs.mkdtempSync(pathm.join(os.tmpdir(), 'dtw-link-')));
+  const link = pathm.join(os.tmpdir(), `dtw-linked-${process.pid}`);
+  fs.symlinkSync(pathm.resolve('.'), link);
+  try {
+    const out = execFileSync(process.execPath, [pathm.join(link, 'scripts/dtw.mjs'), 'status'], { env: { ...process.env, DTW_HOME: real, DTW_KEYCHAIN: '0' }, encoding: 'utf8' });
+    assert.match(out, /Not registered/);
+  } finally {
+    fs.rmSync(link, { force: true });
   }
 });

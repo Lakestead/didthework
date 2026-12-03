@@ -35,6 +35,10 @@ function listen(handler) {
         res.statusCode = 401;
         return res.end('{}');
       }
+      if (req.url === '/api/session/code') {
+        res.statusCode = 201;
+        return res.end(JSON.stringify({ code: 'CODE_once_1234567890abcdefghijklmnopqrstuvw', expires_in: 120 }));
+      }
       if (handler && handler(req, res, body) !== false) return;
       res.statusCode = 404;
       res.end('{}');
@@ -234,4 +238,18 @@ test('export and import: stamps, name and targets, never the token; a newer sign
   assert.match((await run(['import', file], { DTW_HOME: h2 })).stdout, /kept 1 already here/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(h2, 'records', f), 'utf8')).status, 'final');
   assert.notEqual((await run(['import', path.join(h2, 'config.json')], { DTW_HOME: h2 })).code, 0, 'not a backup');
+});
+
+test('a signed result the site held encrypted is opened with the key from the sign link', async () => {
+  const { openHeldResult } = await import('../scripts/dtw.mjs');
+  const crypto = await import('node:crypto');
+  const key = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([c.update(JSON.stringify({ id: ID, status: 'final', claims: ['a claim'] }), 'utf8'), c.final(), c.getAuthTag()]);
+  const held = { enc: 1, id: ID, iv: iv.toString('base64url'), ct: ct.toString('base64url') };
+  assert.deepEqual(openHeldResult(held, key.toString('base64url')), { id: ID, status: 'final', claims: ['a claim'] });
+  assert.equal(openHeldResult(held, crypto.randomBytes(32).toString('base64url')), null, 'the wrong key reads nothing');
+  assert.equal(openHeldResult(held, ''), null);
+  assert.deepEqual(openHeldResult({ status: 'draft' }, ''), { status: 'draft' }, 'a plain result from an older site is passed through');
 });

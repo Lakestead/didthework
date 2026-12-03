@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runDirectly } from './lib/main.mjs';
 import { readConfigQuiet, dtwHome, SESSION_ID_RE } from './lib/live.mjs';
 
 export const NEW_MIN = 800;
@@ -170,7 +171,7 @@ function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (runDirectly(import.meta.url)) {
   main();
   process.exit(0);
 }

@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runDirectly } from './lib/main.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCORER_FILE = path.join(HERE, '..', 'agents', 'scorer.md');
@@ -126,6 +127,6 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (runDirectly(import.meta.url)) {
   process.exit(main(process.argv.slice(2)));
 }
