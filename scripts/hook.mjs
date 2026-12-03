@@ -10,6 +10,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runDirectly } from './lib/main.mjs';
+import { sessionNote } from './lib/onboard.mjs';
 import {
   liveEnabled, readConfigQuiet, getSalt, contentHash, promptCanon, responseCanon, toolCanon, isConnectorTool, appendRecord, readSent, readHead, spawnSender, noteGap, SESSION_ID_RE, MAX_FILE_BYTES,
 } from './lib/live.mjs';
@@ -135,6 +137,22 @@ export async function handle(raw) {
   return 'recorded';
 }
 
+// At session start, at most one short note for the agent: set didthework up, or update it
+// (onboard.mjs). This is the only time the hook prints anything, and only in that event, whose
+// output Claude Code adds to the session's context.
+export function sessionStartOutput(raw) {
+  let input;
+  try {
+    input = JSON.parse(raw);
+  } catch {
+    return '';
+  }
+  if (input?.hook_event_name !== 'SessionStart' || process.env.DTW_LIVE === '0') return '';
+  const codex = typeof input.transcript_path === 'string' && input.transcript_path.includes(`${path.sep}.codex${path.sep}`);
+  const note = sessionNote(readConfigQuiet(), { codex });
+  return note ? JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: note } }) : '';
+}
+
 async function main() {
   let raw = '';
   try {
@@ -143,12 +161,18 @@ async function main() {
     raw = '';
   }
   try {
+    const out = sessionStartOutput(raw);
+    if (out) process.stdout.write(out + '\n');
+  } catch {
+    // never fail the session
+  }
+  try {
     await handle(raw);
   } catch {
     // never fail the session
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (runDirectly(import.meta.url)) {
   main().finally(() => process.exit(0));
 }

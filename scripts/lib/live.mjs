@@ -18,6 +18,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { classifyUserText, canonText } from './text.mjs';
 import { readConfig } from './api.mjs';
+import { noteLatest } from './onboard.mjs';
 
 export const ZERO_HASH = '0'.repeat(64);
 export const LIVE_TYPES = ['session_start', 'prompt', 'response', 'file', 'tool'];
@@ -260,14 +261,22 @@ function apiBase() {
   return (process.env.DTW_API || 'https://didthework.com').replace(/\/+$/, '');
 }
 
-async function postBatch(token, sid, records, timeoutMs) {
+// How long a record may wait before the site witnesses a head that covers it (December 2, 2026,
+// Karl Wirth: "build option 1 with a 5 minute window"). The site counts a record as late after 15
+// minutes, so five leaves room for a slow network or a sleeping machine.
+export function liveWindowMs() {
+  const n = Number(process.env.DTW_LIVE_WINDOW_MS);
+  return process.env.DTW_LIVE_WINDOW_MS !== undefined && Number.isFinite(n) && n >= 0 ? n : 5 * 60 * 1000;
+}
+
+async function postHeads(token, heads, timeoutMs) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetch(apiBase() + '/api/live', {
+    const res = await fetch(apiBase() + '/api/live/head', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ session_id: sid, records }),
+      body: JSON.stringify({ heads }),
       signal: ctl.signal,
     });
     let data = null;
@@ -282,41 +291,65 @@ async function postBatch(token, sid, records, timeoutMs) {
   }
 }
 
-// Send every unsent record. Returns { sent, failed, errors }. Never throws.
-export async function flushLive({ timeoutMs = 5000, batch = 200 } = {}) {
+// Ask the site to witness the newest hash of every session that has records it has not covered.
+// The records themselves stay here; a stamp sends the ones it needs. `.sent` holds the seq of the
+// last head the site accepted. Returns { sent, failed, errors }, where `sent` counts the records
+// newly covered. Never throws.
+export async function flushLive({ timeoutMs = 5000, batch = 100 } = {}) {
   const out = { sent: 0, failed: 0, errors: [] };
   if (!liveEnabled(readConfigQuiet())) return out;
   // The token may be in the Keychain; only the sender needs it, so hooks never touch the Keychain.
   const cfg = readConfig();
   if (!cfg?.token) return out;
+  const pending = [];
   for (const sid of listSessions()) {
+    const was = readSent(sid);
+    const head = readHead(sid);
+    if (head.seq > was) pending.push({ session_id: sid, seq: head.seq, h: head.h, was });
+  }
+  for (let i = 0; i < pending.length; i += batch) {
+    const part = pending.slice(i, i + batch);
     try {
-      let sent = readSent(sid);
-      const head = readHead(sid);
-      let tries = 0;
-      while (sent < head.seq && tries++ < 50) {
-        const recs = readLog(sid).filter((r) => r.seq > sent).slice(0, batch);
-        if (!recs.length) break;
-        const r = await postBatch(cfg.token, sid, recs, timeoutMs);
-        if (r.status === 200 && Number.isInteger(r.data?.head)) {
-          out.sent += Math.max(0, r.data.head - sent);
-          sent = r.data.head;
-          writeSent(sid, sent);
-        } else if (r.status === 409 && Number.isInteger(r.data?.have) && r.data.have !== sent && r.data.have <= head.seq) {
-          sent = r.data.have; // the site has a different point; resend from there
-          writeSent(sid, sent);
-        } else {
-          out.failed++;
-          out.errors.push(`${sid}: ${r.status} ${r.data?.error || ''}`.trim());
-          break;
-        }
+      const r = await postHeads(cfg.token, part.map(({ session_id, seq, h }) => ({ session_id, seq, h })), timeoutMs);
+      if (r.status === 200 && r.data?.latest) noteLatest(r.data.latest);
+      if (r.status !== 200 || !Array.isArray(r.data?.accepted)) {
+        out.failed++;
+        out.errors.push(`${r.status} ${r.data?.error || ''}`.trim());
+        break;
+      }
+      const bySid = new Map(part.map((p) => [p.session_id, p]));
+      for (const a of r.data.accepted) {
+        const p = bySid.get(a.session_id);
+        if (!p || a.seq !== p.seq) continue;
+        writeSent(p.session_id, p.seq);
+        out.sent += p.seq - p.was;
+      }
+      // The site holds a later or different head for the session, so this chain can never be
+      // witnessed. Stop offering it; a stamp of that session will be Self-scored.
+      for (const c of r.data.conflicts || []) {
+        const p = bySid.get(c.session_id);
+        if (!p) continue;
+        writeSent(p.session_id, p.seq);
+        noteGap(p.session_id, `the site holds a different live record (at ${c.have})`);
+        out.errors.push(`${p.session_id}: the site holds a different live record`);
       }
     } catch (e) {
       out.failed++;
-      out.errors.push(`${sid}: ${e.name === 'AbortError' ? 'timed out' : e.message}`);
+      out.errors.push(e.name === 'AbortError' ? 'timed out' : e.message);
+      break;
     }
   }
   return out;
+}
+
+// The records a stamp sends for one session: from the first up to the last head the site
+// witnessed, which is at or after `count`. null when the site has not witnessed that far.
+export function recordsForStamp(sid, count) {
+  const upTo = readSent(sid);
+  if (upTo < count) return null;
+  return readLog(sid)
+    .filter((r) => !r.broken && r.seq <= upTo)
+    .map(({ seq, type, t, sha256, prev_hash, h, ref, path: pth }) => ({ seq, type, t, sha256, prev_hash, h, ref: ref || '', path: pth || '' }));
 }
 
 // Run the sender in the background unless one is already running.
@@ -337,11 +370,29 @@ function anyUnsent() {
   return listSessions().some((sid) => readSent(sid) < readHead(sid).seq);
 }
 
-// The background sender. Loops while new records keep arriving; checks once more after releasing
-// its lock, so a record appended while it was finishing is never left behind.
+// When the oldest record no head covers yet was written (ms), or null when there is none.
+function oldestUnsent() {
+  let oldest = null;
+  for (const sid of listSessions()) {
+    const sent = readSent(sid);
+    if (sent >= readHead(sid).seq) continue;
+    const first = readLog(sid).find((r) => !r.broken && r.seq === sent + 1);
+    const t = first ? Date.parse(first.t) : NaN;
+    if (!Number.isNaN(t) && (oldest === null || t < oldest)) oldest = t;
+    else if (Number.isNaN(t) && oldest === null) oldest = 0;
+  }
+  return oldest;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The background sender. It waits until the oldest uncovered record is one window old, sends the
+// heads, and goes again while records keep arriving, so a session's last records are witnessed
+// even when no further hook fires. It keeps its lock fresh while it waits, and checks once more
+// after releasing it, so a record appended while it was finishing is never left behind.
 export async function runSender() {
   const lock = path.join(liveDir(), '.sender.lock');
-  for (let round = 0; round < 5; round++) {
+  for (let round = 0; round < 24; round++) {
     try {
       fs.mkdirSync(lock);
     } catch {
@@ -353,16 +404,30 @@ export async function runSender() {
         return;
       }
     }
-    let r;
+    const touch = setInterval(() => {
+      try {
+        const now = new Date();
+        fs.utimesSync(lock, now, now);
+      } catch {
+        // lock gone: the wait below still ends
+      }
+    }, 15_000);
+    let r = { failed: 0, sent: 0 };
     try {
-      r = await flushLive();
+      const oldest = oldestUnsent();
+      if (oldest !== null) {
+        const wait = Math.min(liveWindowMs(), Math.max(0, oldest + liveWindowMs() - Date.now()));
+        if (wait) await sleep(wait);
+        r = await flushLive();
+      }
     } finally {
+      clearInterval(touch);
       try {
         fs.rmdirSync(lock);
       } catch {
         // gone
       }
     }
-    if (!anyUnsent() || r.failed || r.sent === 0) return;
+    if (!anyUnsent() || r.failed) return;
   }
 }

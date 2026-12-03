@@ -126,7 +126,7 @@ test('hook records, prints nothing, exits 0 on bad input and with the network do
   console.log(`hook wall time per run (ms): ${times.map((t) => t.toFixed(0)).join(', ')}`);
 }));
 
-test('queued records are sent later and retried from the point the site holds', withHome(async (home) => {
+test('the site is sent the head of each chain, not the records, and a failed send is retried', withHome(async (home) => {
   register(home);
   const got = [];
   let up = false;
@@ -139,9 +139,10 @@ test('queued records are sent later and retried from the point the site holds', 
         res.statusCode = 503;
         return res.end('{}');
       }
+      assert.equal(req.url, '/api/live/head');
       const b = JSON.parse(body);
-      got.push(...b.records.map((r) => r.seq));
-      res.end(JSON.stringify({ ok: true, head: b.records[b.records.length - 1].seq }));
+      got.push(...b.heads);
+      res.end(JSON.stringify({ ok: true, accepted: b.heads.map(({ session_id, seq }) => ({ session_id, seq })), conflicts: [] }));
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -152,12 +153,60 @@ test('queued records are sent later and retried from the point the site holds', 
     assert.equal(r.sent, 0);
     assert.equal(r.failed, 1);
     assert.equal(L.liveStats().queued, 3);
+    assert.equal(L.recordsForStamp('q-1', 3), null, 'nothing witnessed yet');
     up = true;
     r = await L.flushLive();
     assert.equal(r.sent, 3);
-    assert.deepEqual(got, [1, 2, 3]);
+    const head = L.readHead('q-1');
+    assert.deepEqual(got, [{ session_id: 'q-1', seq: 3, h: head.h }], 'one head, and no record content');
     assert.equal(L.liveStats().queued, 0);
+    // a stamp of record 2 sends the records up to the witnessed head
+    assert.deepEqual(L.recordsForStamp('q-1', 2).map((x) => x.seq), [1, 2, 3]);
+    // more work: only the new head goes
+    L.appendRecord('q-1', { type: 'response', sha256: 'a'.repeat(64) });
+    L.appendRecord('q-2', { type: 'prompt', sha256: 'b'.repeat(64) });
+    got.length = 0;
+    r = await L.flushLive();
+    assert.equal(r.sent, 2);
+    assert.deepEqual(got.map((g) => [g.session_id, g.seq]).sort(), [['q-1', 4], ['q-2', 1]]);
   } finally {
+    server.close();
+  }
+}));
+
+test('the background sender waits one window, then sends the head of everything recorded meanwhile', withHome(async (home) => {
+  register(home);
+  const got = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const b = JSON.parse(body);
+      got.push({ at: Date.now(), heads: b.heads });
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ ok: true, accepted: b.heads.map(({ session_id, seq }) => ({ session_id, seq })), conflicts: [] }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  process.env.DTW_API = `http://127.0.0.1:${server.address().port}`;
+  process.env.DTW_LIVE_WINDOW_MS = '400';
+  try {
+    assert.equal(L.liveWindowMs(), 400);
+    const t0 = Date.now();
+    L.appendRecord('w-1', { type: 'prompt', sha256: '1'.repeat(64) });
+    const running = L.runSender();
+    await new Promise((r) => setTimeout(r, 120));
+    L.appendRecord('w-1', { type: 'response', sha256: '2'.repeat(64) });
+    assert.equal(got.length, 0, 'nothing is sent before the window ends');
+    await running;
+    assert.equal(got.length, 1, 'two records, one upload');
+    assert.ok(got[0].at - t0 >= 350, `sent after the window (${got[0].at - t0} ms)`);
+    assert.deepEqual(got[0].heads.map((h) => h.seq), [2]);
+    assert.equal(L.liveStats().queued, 0);
+    delete process.env.DTW_LIVE_WINDOW_MS;
+    assert.equal(L.liveWindowMs(), 5 * 60 * 1000, 'five minutes by default');
+  } finally {
+    delete process.env.DTW_LIVE_WINDOW_MS;
     server.close();
   }
 }));

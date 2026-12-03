@@ -1,5 +1,5 @@
 {
-  "description": "didthework live recording (Claude Code and Codex): a salted hash of each prompt, reply, file write and connector call, hash-chained on this machine and sent to didthework in the background. No text leaves the machine. Does nothing until you register; turn off with `dtw live off`. Also a doc nudge (Claude Code): after a document is written, the agent is reminded once to offer scoring; turn off with `dtw nudge off`.",
+  "description": "didthework live recording (Claude Code and Codex): a salted hash of each prompt, reply, file write and connector call, hash-chained on this machine. About every five minutes the newest hash of the chain is sent to didthework in the background. No text leaves the machine. Does nothing until you register; turn off with `dtw live off`. Also a doc nudge (Claude Code): after a document is written, the agent is reminded once to offer scoring; turn off with `dtw nudge off`.",
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs\"", "timeout": 5 }] }

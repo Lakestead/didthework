@@ -26,6 +26,9 @@
 //   dtw live [on|off|flush]
 //   dtw nudge [on|off]
 //   dtw status
+//   dtw setup                        what is left to set up on this computer, with the exact commands
+//   dtw help [--codex]               how to use didthework, in plain words
+//   dtw update [--force]             download the newest version from your download link and reinstall it
 //   dtw open
 //   dtw rotate                      new account token; signs out every browser, voids old sign-in links
 //
@@ -33,7 +36,7 @@
 // keeps nothing per stamp (November 28, 2026). It computes the scores, signs the mark, hands back a
 // sealed ticket and forgets. The only network calls are POST /api/register, POST /api/stamps (the
 // contract payload: score inputs, counts, hashes, live chain heads, your name; no label, kind of
-// work or item summaries), POST /api/live (salted hashes only), GET /api/sign/result/<id> (a signed
+// work or item summaries), POST /api/live/head (the newest hash of each live chain, about every five minutes), GET /api/sign/result/<id> (a signed
 // mark, collected once), GET /api/me (handle and passkeys), POST /api/rotate, and GET and DELETE
 // /api/legacy (dtw migrate). The ticket, key claims and label go to the browser in the sign link's
 // # fragment, which browsers never send to a server; only the ticket and the claims you tick are
@@ -43,6 +46,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runDirectly } from './lib/main.mjs';
+import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer } from './lib/onboard.mjs';
 import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, exportText } from './lib/office.mjs';
@@ -52,7 +57,7 @@ import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verif
 import { computeScores, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
 import { checkLive } from './lib/livecheck.mjs';
 import { attributeApp } from './lib/appwriting.mjs';
-import { flushLive, liveStats, liveEnabled, readLog } from './lib/live.mjs';
+import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
@@ -770,8 +775,14 @@ async function finalize(runId, outFile, flags) {
 
   if (!cfg?.token) die('not registered. Run: dtw register <handle>');
   // The site must already hold the live chain the stamp points to.
-  if (res.payload.live?.claimed === 'live') await flushLive();
-  const resp = await request('POST', '/api/stamps', { body: sent, token: cfg.token });
+  // The site must have witnessed the head of each live chain the stamp points to. The stamp then
+  // carries those sessions' records, which the site checks against what it witnessed and forgets.
+  let body = sent;
+  if (res.payload.live?.claimed === 'live') {
+    await flushLive();
+    body = { ...sent, live: { ...sent.live, sessions: sent.live.sessions.map((s) => ({ ...s, records: recordsForStamp(s.session_id, s.count) ?? undefined })) } };
+  }
+  const resp = await request('POST', '/api/stamps', { body, token: cfg.token });
   if (!resp.ok) die(`POST /api/stamps failed (${resp.status}): ${JSON.stringify(resp.data)}`);
   const d = resp.data || {};
   const id = d.id;
@@ -868,10 +879,41 @@ function b64url(s) {
 
 // The sign link. Signs in through /login#t=<token>, then goes on to /sign; the stamp's sealed ticket,
 // its key claims and its label ride in the # fragment, which the browser never sends to a server.
-export function signLink(base, token, ticket, claims, label) {
+// `code` is a one-time sign-in code from the site (it works once, for two minutes), so the link
+// never carries the account token. `key` is the key the site stores the signed result under until
+// this machine collects it; the site does not keep the key.
+export function signLink(base, code, ticket, claims, label, key = '') {
   const c = claims && claims.length ? `&c=${b64url(JSON.stringify(claims))}` : '';
   const l = label ? `&l=${b64url(JSON.stringify(String(label)))}` : '';
-  return `${base}/login#t=${token}&next=/sign&k=${ticket}${c}${l}`;
+  const e = key ? `&e=${key}` : '';
+  return `${base}/login#s=${code}&next=/sign&k=${ticket}${c}${l}${e}`;
+}
+
+// A one-time sign-in code for a link this machine is about to open or print.
+async function signInCode(token) {
+  let r;
+  try {
+    r = await request('POST', '/api/session/code', { token });
+  } catch (e) {
+    die(`could not reach ${apiBase()} for a sign-in link (${e.message})`);
+  }
+  if (!r.ok || typeof r.data?.code !== 'string') die(`could not get a sign-in link (${r.status}): ${JSON.stringify(r.data)}`);
+  return r.data.code;
+}
+
+// The signed result as the site held it: encrypted with the key from the sign link (AES-256-GCM,
+// the tag is the last 16 bytes), or plain from before plugin 0.16.0. null when it cannot be read.
+export function openHeldResult(d, key) {
+  if (!d?.enc) return d;
+  if (!key) return null;
+  try {
+    const ct = Buffer.from(d.ct, 'base64url');
+    const dec = crypto.createDecipheriv('aes-256-gcm', Buffer.from(key, 'base64url'), Buffer.from(d.iv, 'base64url'));
+    dec.setAuthTag(ct.subarray(ct.length - 16));
+    return JSON.parse(Buffer.concat([dec.update(ct.subarray(0, ct.length - 16)), dec.final()]).toString('utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function openInBrowser(url) {
@@ -900,8 +942,10 @@ async function collectSigned(found) {
   } catch {
     return false; // offline: the local record is used as it is
   }
-  if (!r.ok || !r.data?.status) return false;
-  const d = r.data;
+  if (!r.ok) return false;
+  const d = openHeldResult(r.data, found.record.result_key);
+  if (!d?.status) return false;
+  delete found.record.result_key;
   Object.assign(found.record, {
     status: d.status,
     claims: d.claims || [],
@@ -969,9 +1013,14 @@ async function sign(id, flags) {
   if (rec.superseded_by) die(`a newer stamp (${rec.superseded_by}) replaces ${id}; sign the newer one.`);
   if (!rec.ticket) die(`stamp ${id} has no sign ticket on this machine, so run dtw migrate`);
   const claims = rec.key_claims || [];
-  const link = signLink(apiBase(), cfg.token, rec.ticket, claims, rec.payload?.label);
+  // The key the signed result is stored under stays in the local record until it is collected.
+  if (!rec.result_key) {
+    rec.result_key = crypto.randomBytes(32).toString('base64url');
+    saveRecordAt(found.path, rec);
+  }
+  const link = signLink(apiBase(), await signInCode(cfg.token), rec.ticket, claims, rec.payload?.label, rec.result_key);
   if (flags.print) {
-    process.stdout.write(`${link}\n(This link contains your token, so do not share it.)\n`);
+    process.stdout.write(`${link}\n(This link works once and expires in two minutes.)\n`);
   } else {
     await openInBrowser(link);
     process.stdout.write(`Opened the sign page for ${id} in your browser${claims.length ? ` with ${claims.length} key claim${claims.length === 1 ? '' : 's'} to tick` : ''}.\n`);
@@ -1002,7 +1051,7 @@ async function live(sub) {
   }
   if (sub === 'flush') {
     const r = await flushLive();
-    process.stdout.write(`Sent ${r.sent} record(s).${r.failed ? ` Failed: ${r.errors.join('; ')}` : ''}\n`);
+    process.stdout.write(`The site witnessed ${r.sent} more record(s).${r.failed ? ` Failed: ${r.errors.join('; ')}` : ''}\n`);
     return;
   }
   process.stdout.write('usage: dtw live on | off | flush\n');
@@ -1055,6 +1104,11 @@ function recordScores(r) {
 }
 
 function status() {
+  {
+    const v = installedVersion();
+    const latest = readState().latest;
+    process.stdout.write(`Plugin: ${v}${latest && newer(latest, v) ? `, and ${latest} is available (dtw update)` : ''}\n`);
+  }
   const cfg = readConfig();
   process.stdout.write(`API: ${apiBase()}\n`);
   process.stdout.write(cfg?.handle ? `Registered as ${cfg.handle}\n` : 'Not registered. Run: dtw register <handle>\n');
@@ -1095,10 +1149,10 @@ async function rotate() {
   process.stdout.write('New token saved, so every browser session is signed out and old sign-in links no longer work. To sign in again, run dtw open\n');
 }
 
-function open() {
+async function open() {
   const cfg = readConfig();
   if (!cfg?.token) die('not registered. Run: dtw register <handle>');
-  process.stdout.write(`${apiBase()}/login#t=${cfg.token}\n(This link opens your account page with your handle and passkeys. It contains your token, so do not share it.)\n`);
+  process.stdout.write(`${apiBase()}/login#s=${await signInCode(cfg.token)}\n(This link opens your account page with your handle and passkeys. It works once and expires in two minutes.)\n`);
 }
 
 // Your stamps, trends and targets as a page built on this machine. Nothing is fetched.
@@ -1295,6 +1349,9 @@ async function main() {
       await finalize(pos[0], pos[1], flags);
     } else if (cmd === 'targets') targets(pos);
     else if (cmd === 'status') status();
+    else if (cmd === 'setup') process.stdout.write(`${await setupSteps()}\n`);
+    else if (cmd === 'help') process.stdout.write(`${helpText({ codex: !!flags.codex })}\n`);
+    else if (cmd === 'update') await updatePlugin({ force: !!flags.force });
     else if (cmd === 'name') setName(pos.join(' '));
     else if (cmd === 'sign') await sign(pos[0], flags);
     else if (cmd === 'line') {
@@ -1310,7 +1367,7 @@ async function main() {
       summary(pos[0], pos[1]);
     } else if (cmd === 'live') await live(pos[0]);
     else if (cmd === 'nudge') await nudge(pos[0]);
-    else if (cmd === 'open') open();
+    else if (cmd === 'open') await open();
     else if (cmd === 'rotate') await rotate();
     else if (cmd === 'trends') await trends(flags);
     else if (cmd === 'migrate') await migrate();
@@ -1318,7 +1375,7 @@ async function main() {
     else if (cmd === 'keychain') moveToKeychain();
     else if (cmd === 'import') importBackup(pos[0]);
     else {
-      process.stdout.write('usage: dtw register <handle> | name "Your Name" | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | trends | migrate | export [file] | import <file> | keychain\n');
+      process.stdout.write('usage: dtw setup | help | update | register <handle> | name "Your Name" | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | trends | migrate | export [file] | import <file> | keychain\n');
       if (cmd) process.exit(1);
     }
   } catch (e) {
@@ -1326,4 +1383,4 @@ async function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (runDirectly(import.meta.url)) main();
