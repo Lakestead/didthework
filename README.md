@@ -77,6 +77,8 @@ In Claude Code:
 | `/didthework:dtw nudge on\|off` | Turns the doc nudge on or off |
 | `/didthework:dtw status` | Shows your handle, name, live recording (events sent and queued) and recent local records |
 | `/didthework:dtw rotate` | Makes a new token, signs out every browser and stops old sign-in links from working, so run it if a sign-in link or your token may have got out |
+| `/didthework:dtw check github` | Checks your name: you sign in to your GitHub account in the browser, and your marks then show `github.com/<you>` with the date. The check is kept on this machine as a sealed note and lasts a year. `check clear` cancels it. |
+| `/didthework:dtw check email <work address>` then `check code <code>` | For people whose company has a didthework Team plan: a code is mailed to your work address, and once you type it back your marks show the company's name and domain for 30 days. Renew with the same two commands. didthework uses the address once to send the code and does not keep it. |
 | `/didthework:dtw setup` | Walks you through registering, your name and a passkey, one step at a time. The plugin offers it once at the start of your first session. |
 | `/didthework:dtw help` | How to use didthework, in plain words |
 | `/didthework:dtw update` | Downloads the newest version from your download link and reinstalls it. The plugin offers it once when a new version is out. |

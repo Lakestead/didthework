@@ -13,6 +13,11 @@
 //                [--replaces ID | --no-replaces] [--model ID]
 //   dtw targets [set <work_kind> <thinking> <doing>]   kept on this machine
 //   dtw name "Karl Wirth"                              kept on this machine, sent with each stamp
+//   dtw check [github | clear]     check your name: sign in to your GitHub account, and your marks then
+//                                   show it. The check is kept on this machine.
+//   dtw check email <address> then dtw check code <code>
+//                                   Team plan: prove you work at your company, and your marks show its
+//                                   name for 30 days. Only for domains whose company has a Team plan.
 //   dtw sign <id> [--print] [--wait [SECONDS]]
 //   dtw line <id>
 //   dtw mark <id> [--format text|markdown|html|slack]
@@ -46,6 +51,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkNotes, checkNotices, savedChecks, listChecks, checkEmail, checkCode, checkGithub, checkClear, forgetChecks } from './lib/check.mjs';
 import { runDirectly } from './lib/main.mjs';
 import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer } from './lib/onboard.mjs';
 import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
@@ -777,10 +783,12 @@ async function finalize(runId, outFile, flags) {
   // The site must already hold the live chain the stamp points to.
   // The site must have witnessed the head of each live chain the stamp points to. The stamp then
   // carries those sessions' records, which the site checks against what it witnessed and forgets.
-  let body = sent;
+  // Saved name checks go along as sealed notes; the site writes the ones that hold into the mark.
+  const notes = checkNotes(cfg);
+  let body = notes.length ? { ...sent, checks: notes } : sent;
   if (res.payload.live?.claimed === 'live') {
     await flushLive();
-    body = { ...sent, live: { ...sent.live, sessions: sent.live.sessions.map((s) => ({ ...s, records: recordsForStamp(s.session_id, s.count) ?? undefined })) } };
+    body = { ...body, live: { ...sent.live, sessions: sent.live.sessions.map((s) => ({ ...s, records: recordsForStamp(s.session_id, s.count) ?? undefined })) } };
   }
   const resp = await request('POST', '/api/stamps', { body, token: cfg.token });
   if (!resp.ok) die(`POST /api/stamps failed (${resp.status}): ${JSON.stringify(resp.data)}`);
@@ -791,6 +799,7 @@ async function finalize(runId, outFile, flags) {
   const scores = Object.keys(server).length ? { ...res.scores, ...server } : res.scores;
   record.id = id;
   record.stamped_at = d.created_at || record.created;
+  record.checks = d.checks || [];
   record.server_scores = server;
   record.trust = d.trust || null;
   record.name = d.name || '';
@@ -823,6 +832,7 @@ async function finalize(runId, outFile, flags) {
   process.stdout.write(report({ ...res, scores }, line) + '\n');
   if (record.trust) process.stdout.write(`\nThe site set the trust level to ${record.trust.level === 'live' ? 'Recorded Live' : 'Self-scored'}${record.trust.reason ? ` (${record.trust.reason})` : ''}.\n`);
   if (record.restamp > 1) process.stdout.write(`\nThis is stamp ${record.restamp} of this exact text, and the mark says so.\n`);
+  for (const n of checkNotices(cfg, d)) process.stdout.write(`\n${n}\n`);
   if (mismatch.length) process.stdout.write(`\nNote: the site computed different values for ${mismatch.join(', ')}; the site's values are shown.\n`);
   if (record.writes_line) process.stdout.write(`\nScore line written to the end of ${res.manifest.file} (status "Not signed" until you sign).\n`);
   else if (res.payload.kind === 'doc') process.stdout.write(`\nNothing was written into ${res.manifest.app ? `the ${res.manifest.app.label}` : res.manifest.file}. To place the mark there, print it with: dtw mark ${id} --format html (or text)\n`);
@@ -1113,6 +1123,7 @@ function status() {
   process.stdout.write(`API: ${apiBase()}\n`);
   process.stdout.write(cfg?.handle ? `Registered as ${cfg.handle}\n` : 'Not registered. Run: dtw register <handle>\n');
   if (cfg?.handle) process.stdout.write(cfg.name ? `Name on stamps: ${cfg.name}\n` : 'Name on stamps: not set. Run: dtw name "Your Name"\n');
+  if (cfg?.handle) process.stdout.write(`Name check: ${savedChecks(cfg).map((c) => `${c.t === 'github' ? `github.com/${c.v}` : `${c.v} (${c.dom})`} until ${c.valid_until}`).join(', ') || 'none (dtw check github)'}\n`);
   const ls = liveStats();
   const on = liveEnabled(cfg);
   process.stdout.write(`Live recording: ${on ? 'on' : cfg?.token ? 'off (dtw live on)' : 'off until you register'}. ${ls.sessions} session(s), ${ls.total} event(s): ${ls.sent} sent, ${ls.queued} queued${ls.gaps ? `, ${ls.gaps} gap(s) reported` : ''}${ls.last ? `. Last event ${ls.last.slice(0, 16).replace('T', ' ')} UTC` : ''}.\n`);
@@ -1147,6 +1158,19 @@ async function rotate() {
   const { pending_token, ...rest } = readConfig();
   writeConfig({ ...rest, token: next }, { remove: ['pending_token'] });
   process.stdout.write('New token saved, so every browser session is signed out and old sign-in links no longer work. To sign in again, run dtw open\n');
+  if (forgetChecks()) process.stdout.write('Your name checks were cancelled with the old token. Run dtw check github to redo them.\n');
+}
+
+async function check(pos) {
+  if (!readConfig()?.token) die('not registered. Run: dtw register <handle>');
+  const say = (t) => process.stdout.write(`${t}\n`);
+  const [sub, arg] = pos;
+  if (!sub) say(listChecks());
+  else if (sub === 'email' && arg) say(await checkEmail(arg));
+  else if (sub === 'code' && arg) say(await checkCode(pos.slice(1).join('')));
+  else if (sub === 'github') say(await checkGithub({ say }));
+  else if (sub === 'clear') say(await checkClear());
+  else die('usage: dtw check | check github | check email <work address> | check code <code> | check clear');
 }
 
 async function open() {
@@ -1368,6 +1392,7 @@ async function main() {
     } else if (cmd === 'live') await live(pos[0]);
     else if (cmd === 'nudge') await nudge(pos[0]);
     else if (cmd === 'open') await open();
+    else if (cmd === 'check') await check(pos);
     else if (cmd === 'rotate') await rotate();
     else if (cmd === 'trends') await trends(flags);
     else if (cmd === 'migrate') await migrate();
@@ -1375,7 +1400,7 @@ async function main() {
     else if (cmd === 'keychain') moveToKeychain();
     else if (cmd === 'import') importBackup(pos[0]);
     else {
-      process.stdout.write('usage: dtw setup | help | update | register <handle> | name "Your Name" | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | trends | migrate | export [file] | import <file> | keychain\n');
+      process.stdout.write('usage: dtw setup | help | update | register <handle> | name "Your Name" | check [github|email <address>|code <code>|clear] | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | trends | migrate | export [file] | import <file> | keychain\n');
       if (cmd) process.exit(1);
     }
   } catch (e) {

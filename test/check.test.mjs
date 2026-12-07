@@ -1,0 +1,151 @@
+// The name check: dtw check email | code | github | clear, the notes sent with a stamp, reminders.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from './helpers.mjs';
+import { checkNotes, checkNotices, savedChecks } from '../scripts/lib/check.mjs';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'dtw.mjs');
+const run = (args, env) => new Promise((resolve) => execFile('node', [CLI, ...args], { env: { ...process.env, ...env } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr })));
+const TOKEN = 'tok_abcdefghijklmnopqrstuvwxyz';
+const day = (n) => new Date(Date.now() + n * 86400_000).toISOString().slice(0, 10);
+
+async function withSite(handler, fn) {
+  const seen = [];
+  const s = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : null;
+      seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+      const [status, data] = handler({ method: req.method, url: req.url, body, seen, base: `http://127.0.0.1:${s.address().port}` });
+      res.statusCode = status;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(data));
+    });
+  });
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  const home = tmpdir();
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ handle: 'tester', token: TOKEN, name: 'T Ester' }), { mode: 0o600 });
+  const env = { DTW_HOME: home, DTW_API: `http://127.0.0.1:${s.address().port}`, DTW_CHECK_POLL_MS: '20', DTW_CHECK_WAIT_MS: '400' };
+  const config = () => JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+  try {
+    await fn({ env, seen, home, config });
+  } finally {
+    s.close();
+  }
+}
+
+test('check email then code: the note is saved locally, the address is not', async () => {
+  await withSite(({ url }) => {
+    if (url === '/api/check/email') return [200, { ok: true, domain: 'acme.example', minutes: 15 }];
+    if (url === '/api/check/code') return [200, { note: 'NOTE.org', check: { t: 'org', v: 'Acme', dom: 'acme.example', d: day(0) }, valid_until: day(30) }];
+    return [404, {}];
+  }, async ({ env, seen, config, home }) => {
+    const a = await run(['check', 'email', 'pat@acme.example'], env);
+    assert.equal(a.code, 0, a.stderr);
+    assert.match(a.stdout, /mailed to your address at acme\.example/);
+    assert.match(a.stdout, /dtw check code/);
+    assert.deepEqual(seen[0].body, { email: 'pat@acme.example' });
+    assert.equal(seen[0].auth, `Bearer ${TOKEN}`);
+    const b = await run(['check', 'code', '1234-5678'], env);
+    assert.equal(b.code, 0, b.stderr);
+    assert.deepEqual(seen[1].body, { code: '1234-5678' });
+    assert.match(b.stdout, /Company checked: Acme \(acme\.example\)/);
+    assert.deepEqual(config().checks.org, { v: 'Acme', d: day(0), dom: 'acme.example', valid_until: day(30), note: 'NOTE.org' });
+    assert.equal(config().name, 'T Ester', 'the rest of the config is kept');
+    assert.doesNotMatch(fs.readFileSync(path.join(home, 'config.json'), 'utf8'), /karl@/);
+    assert.equal(fs.statSync(path.join(home, 'config.json')).mode & 0o777, 0o600);
+    const list = await run(['check'], env);
+    assert.match(list.stdout, new RegExp(`company Acme \\(acme\\.example\\): checked ${day(0)}, counts on new marks until ${day(30)}`));
+    assert.match((await run(['status'], env)).stdout, /Name check: Acme \(acme\.example\) until/);
+  });
+});
+
+test('check email: the site\'s refusal is shown and nothing is saved', async () => {
+  await withSite(() => [400, { error: 'gmail.com gives a mailbox to anyone' }], async ({ env, config }) => {
+    const r = await run(['check', 'email', 'k@gmail.com'], env);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /gmail\.com gives a mailbox to anyone/);
+    const c = await run(['check', 'code', '00000000'], env);
+    assert.notEqual(c.code, 0);
+    assert.equal(config().checks, undefined);
+    assert.notEqual((await run(['check', 'email'], env)).code, 0, 'an address is required');
+    assert.notEqual((await run(['check', 'nonsense'], env)).code, 0);
+  });
+});
+
+test('check github: prints the link, waits, saves the note when the browser step is done', async () => {
+  let polls = 0;
+  await withSite(({ url, base }) => {
+    if (url === '/api/check/github') return [200, { url: `${base}/check/github?s=START`, poll: 'p'.repeat(24), minutes: 15 }];
+    if (url === '/api/check/github/collect') return ++polls < 3 ? [202, { pending: true }] : [200, { note: 'NOTE.gh', check: { t: 'github', v: 'karlwirth', n: 7, d: day(0) }, valid_until: day(365) }];
+    return [404, {}];
+  }, async ({ env, seen, config }) => {
+    const r = await run(['check', 'github'], env);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /check\/github\?s=START/);
+    assert.match(r.stdout, /names your account \(@tester\)/);
+    assert.match(r.stdout, /GitHub account checked: github\.com\/karlwirth/);
+    assert.equal(polls, 3);
+    assert.deepEqual(seen.at(-1).body, { poll: 'p'.repeat(24) });
+    assert.deepEqual(config().checks.github, { v: 'karlwirth', d: day(0), n: 7, valid_until: day(365), note: 'NOTE.gh' });
+  });
+});
+
+test('check github: gives up after the wait, and refuses a link to another site', async () => {
+  await withSite(({ url, base }) => (url === '/api/check/github' ? [200, { url: `${base}/check/github?s=S`, poll: 'p'.repeat(24) }] : [202, { pending: true }]), async ({ env, config }) => {
+    const r = await run(['check', 'github'], env);
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /Timed out waiting for GitHub/);
+    assert.equal(config().checks, undefined);
+  });
+  await withSite(() => [200, { url: 'https://evil.example/check/github?s=S', poll: 'p'.repeat(24) }], async ({ env }) => {
+    const r = await run(['check', 'github'], env);
+    assert.notEqual(r.code, 0);
+    assert.doesNotMatch(r.stdout, /evil\.example/);
+  });
+});
+
+test('check clear and rotate remove the saved notes', async () => {
+  await withSite(({ url, method }) => (url === '/api/check' && method === 'DELETE' ? [200, { ok: true }] : url === '/api/rotate' ? [200, { ok: true, handle: 'tester' }] : [404, {}]), async ({ env, config, home }) => {
+    const put = () => fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ ...config(), checks: { org: { v: 'Acme', dom: 'acme.example', d: day(0), valid_until: day(30), note: 'N' } } }));
+    put();
+    const r = await run(['check', 'clear'], env);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /Name not checked/);
+    assert.equal(config().checks, undefined);
+    assert.equal(config().token, TOKEN);
+    put();
+    const rot = await run(['rotate'], env);
+    assert.equal(rot.code, 0, rot.stderr);
+    assert.match(rot.stdout, /name checks were cancelled/);
+    assert.equal(config().checks, undefined);
+    assert.notEqual(config().token, TOKEN);
+  });
+});
+
+test('notes sent with a stamp: only checks that have not run out; notices say why and when to renew', () => {
+  const cfg = { checks: {
+    org: { v: 'Acme', dom: 'acme.example', d: day(-40), valid_until: day(-10), note: 'OLD' },
+    email: { v: 'acme.example', d: day(-1), valid_until: day(80), note: 'OLD-KIND' },
+    github: { v: 'karlwirth', n: 7, d: day(-355), valid_until: day(10), note: 'GH' },
+    sso: { note: 'X' },
+  } };
+  assert.deepEqual(savedChecks(cfg).map((c) => c.t), ['org', 'github']);
+  assert.deepEqual(checkNotes(cfg), ['GH']);
+  const n = checkNotices(cfg, { checks_dropped: [] });
+  assert.equal(n.length, 2);
+  assert.match(n[0], /company Acme \(acme\.example\) ran out on .* dtw check email <your address at acme\.example>/);
+  assert.match(n[1], /GitHub account github\.com\/karlwirth runs out on .* dtw check github/);
+  const fresh = { checks: { org: { v: 'Acme', dom: 'acme.example', d: day(0), valid_until: day(30), note: 'N' } } };
+  assert.deepEqual(checkNotices(fresh, { checks_dropped: [] }), []);
+  assert.match(checkNotices(fresh, { checks_dropped: [{ t: 'org', reason: 'team not active' }] })[0], /did not accept your saved check of company Acme \(acme\.example\)/);
+  assert.match(checkNotices({}, {})[0], /^Name not checked/);
+  assert.deepEqual(checkNotes({}), []);
+  assert.deepEqual(checkNotes(null), []);
+});
