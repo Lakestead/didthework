@@ -73,7 +73,7 @@ export async function checkEmail(address) {
   const cfg = readConfig();
   const r = await request('POST', '/api/check/email', { body: { email: String(address || '') }, token: cfg.token });
   if (!r.ok) fail('The code was not sent', r);
-  return `A code was mailed to your address at ${r.data.domain}. It works for ${r.data.minutes} minutes.\nWhen it arrives, run: dtw check code <the code>\n(didthework uses the address once to send the code and does not keep it.)`;
+  return `A code was mailed to your address at ${r.data.domain}. It works for ${r.data.minutes} minutes.\nWhen it arrives, run: dtw check code <the code>\n(didthework uses the address once to send the code and does not keep it. Cloudflare's mail service keeps a delivery record.)`;
 }
 
 export async function checkCode(code) {
