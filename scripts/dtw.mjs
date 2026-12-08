@@ -25,7 +25,8 @@
 //                 didthework, checked in the reader's browser.
 //   dtw trends                      your stamps, trends and targets, as a page built on this machine
 //   dtw migrate                     copy stamps made before plugin 0.11.0 home, then delete them from the site
-//   dtw export [file]               back up stamps, name and targets (no token); dtw import <file> restores
+//   dtw export [file]               back up stamps, name and targets (no token) to ~/.didthework/backups
+//                                   unless a file is named; dtw import <file> restores
 //   dtw keychain                    move the token from config.json into the macOS Keychain
 //   dtw summary <run-id> <file>     optional: the person's own summary, judged per key claim
 //   dtw live [on|off|flush]
@@ -36,14 +37,18 @@
 //   dtw update [--force]             download the newest version from your download link and reinstall it
 //   dtw open
 //   dtw rotate                      new account token; signs out every browser, voids old sign-in links
+//   dtw delete-account [handle]     delete the account on the site (asks for the handle to confirm)
 //
 // Privacy: conversation text and artifact text stay on this machine, and so do your stamps: the site
 // keeps nothing per stamp (November 28, 2026). It computes the scores, signs the mark, hands back a
 // sealed ticket and forgets. The only network calls are POST /api/register, POST /api/stamps (the
-// contract payload: score inputs, counts, hashes, live chain heads, your name; no label, kind of
-// work or item summaries), POST /api/live/head (the newest hash of each live chain, about every five minutes), GET /api/sign/result/<id> (a signed
-// mark, collected once), GET /api/me (handle and passkeys), POST /api/rotate, and GET and DELETE
-// /api/legacy (dtw migrate). The ticket, key claims and label go to the browser in the sign link's
+// contract payload: score inputs with the measures as shares, a document's word count, hashes,
+// live chain heads, the scorer version, your name; no label, kind of work or item summaries, and
+// since December 7, 2026 no commit id, session or round counts, model name or prompt hash), POST /api/live/head (the newest hash of each live chain, about every five minutes), GET /api/sign/result/<id> (a signed
+// mark, collected once), GET /api/me (handle and passkeys), DELETE /api/me (dtw delete-account),
+// POST /api/rotate, POST /api/session/code (a one-time sign-in code), /api/check/* (name checks),
+// GET /api/plugin and the signed download (dtw update), and GET and DELETE /api/legacy (dtw migrate).
+// Every call goes to https://didthework.com and nowhere else. The ticket, key claims and label go to the browser in the sign link's
 // # fragment, which browsers never send to a server; only the ticket and the claims you tick are
 // sent when signing.
 
@@ -59,12 +64,14 @@ import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, exportText } from './lib/office.mjs';
 import { buildEvents, addFinalHandEdits, renderChunks, writePackage } from './lib/evidence.mjs';
 import { FileTracker, measureFile, addMeasures, verifyVersions } from './lib/measures.mjs';
-import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verifySummary, SUMMARY_LEVEL, LEVEL_NAMES, canon } from './lib/verify.mjs';
-import { computeScores, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
-import { checkLive } from './lib/livecheck.mjs';
+import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verifySummary, SUMMARY_LEVEL, LEVEL_NAMES, canon, parseAgentJson } from './lib/verify.mjs';
+import { computeScores, scaleMeasures, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
+import { checkLive, LIVE_REASONS } from './lib/livecheck.mjs';
 import { attributeApp } from './lib/appwriting.mjs';
-import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp } from './lib/live.mjs';
+import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
+import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
+import { pruneVersions } from './lib/codex.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
 
@@ -103,13 +110,19 @@ function parseArgs(argv) {
   return { pos, flags };
 }
 
-const workDir = (id) => path.join(dtwHome(), 'work', id);
+// A run id never leaves the work folder (December 7, 2026).
+const workDir = (id) => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(String(id)) || String(id).includes('..')) die('that run id is not valid');
+  return path.join(dtwHome(), 'work', String(id));
+};
 const recordsDir = () => path.join(dtwHome(), 'records');
 const WORK_KEEP_DAYS = 7;
 
 // Evidence packages hold conversation excerpts. A saved stamp's package is deleted at once; one never
 // saved is deleted after a week (November 28, 2026, Karl Wirth: the Mac is now the vault).
 function pruneWork() {
+  // The copies of files Codex edited (live/files) go after 90 days (December 7, 2026).
+  pruneVersions();
   const root = path.join(dtwHome(), 'work');
   let names = [];
   try {
@@ -281,7 +294,7 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     const raw = office ? officeText(abs) : fs.readFileSync(abs, 'utf8');
     artifactText = normalizeArtifact(raw);
     manifestExtra = office
-      ? { file: abs, source: 'office', measured: false, artifact_key: `doc:${abs}`, trust_note: 'The file was written by scripts, which the live record does not cover.' }
+      ? { file: abs, source: 'office', measured: false, artifact_key: `doc:${abs}`, trust_note: LIVE_REASONS.scripts }
       : { file: abs };
     if (office) timelineExtra = { app_text: raw };
     else finals = new Map([[abs, raw]]);
@@ -402,10 +415,13 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     est_tokens: Math.round(evidenceChars / 4),
     ...manifestExtra,
   };
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  // Files in the run folder hold conversation excerpts, so they are private (mode 600) even when
+  // the didthework folder was made with a looser mode (December 7, 2026).
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2), { mode: 0o600 });
   fs.writeFileSync(
     path.join(dir, 'timeline.json'),
     JSON.stringify({ trackers: [...trackers.values()].map(trackerToJson), artifact: kind === 'commit' ? hashText : undefined, ...timelineExtra }),
+    { mode: 0o600 },
   );
   return { dir, manifest };
 }
@@ -437,12 +453,13 @@ function summary(runId, textFile) {
   if (text.length > 6000) die('the summary is longer than 6,000 characters. A few sentences are enough.');
   const out = path.join(dir, 'summary-output.json');
   fs.rmSync(out, { force: true });
-  fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ text, claims_key: claimsKey(claims), created: new Date().toISOString() }, null, 2));
+  fs.writeFileSync(path.join(dir, 'summary.json'), JSON.stringify({ text, claims_key: claimsKey(claims), created: new Date().toISOString() }, null, 2), { mode: 0o600 });
   const index = [
     '# didthework summary package',
     '',
     `Final artifact: ${path.join(dir, 'artifact.txt')}`,
-    `Write your JSON to: ${out}`,
+    // The judge only reads (December 7, 2026): the agent that launched it saves its reply here.
+    `Your reply is saved by the agent that launched you to: ${out}`,
     '',
     '## Key claims',
     '',
@@ -455,8 +472,8 @@ function summary(runId, textFile) {
     'SUMMARY>>>',
     '',
   ].join('\n');
-  fs.writeFileSync(path.join(dir, 'SUMMARY.md'), index);
-  process.stdout.write(`Summary saved (${text.length} characters, ${claims.length} key claims to check).\nSummary package: ${path.join(dir, 'SUMMARY.md')}\nSUMMARY_INDEX=${path.join(dir, 'SUMMARY.md')}\nNext, launch the summary judge with only that path and then run finalize again.\n`);
+  fs.writeFileSync(path.join(dir, 'SUMMARY.md'), index, { mode: 0o600 });
+  process.stdout.write(`Summary saved (${text.length} characters, ${claims.length} key claims to check).\nSummary package: ${path.join(dir, 'SUMMARY.md')}\nSUMMARY_INDEX=${path.join(dir, 'SUMMARY.md')}\nSUMMARY_OUTPUT=${out}\nNext, launch the summary judge with only the SUMMARY.md path, save its reply unchanged to the SUMMARY_OUTPUT path, and then run finalize again.\n`);
 }
 
 // The saved summary and the judge's output, only if the judge ran on this summary and the key
@@ -467,7 +484,7 @@ function readSummary(dir, keyClaims) {
     if (s.claims_key !== claimsKey(keyClaims)) return null;
     const out = path.join(dir, 'summary-output.json');
     if (fs.statSync(out).mtimeMs < fs.statSync(path.join(dir, 'summary.json')).mtimeMs) return null;
-    return { text: String(s.text || ''), judge: readJson(out) };
+    return { text: String(s.text || ''), judge: parseAgentJson(fs.readFileSync(out, 'utf8')) };
   } catch {
     return null;
   }
@@ -593,11 +610,19 @@ export function computeRun(runId, output, opts = {}) {
   // Word count of the doc, used by the site only to flag a Final signed faster than it can be read.
   if (manifest.kind === 'doc') counts.words = normalizeArtifact(artifactText).split(/\s+/).filter(Boolean).length;
   const targetPaths = manifest.kind === 'doc' ? [manifest.file].filter(Boolean) : timeline.trackers.map((t) => t.path);
-  let live = opts.noLive ? { claimed: 'self', reason: 'Live check turned off.', sessions: [] } : manifest.trust_note ? { claimed: 'self', reason: manifest.trust_note, sessions: [] } : checkLive(manifest.sessions, targetPaths, { toolIds: manifest.live_tools });
+  // The reason for a Self-scored claim is always one of the fixed sentences in LIVE_REASONS
+  // (December 7, 2026): it goes to the site, so it names no session. A note saved by an earlier
+  // prepare that is not one of them is replaced by the sentence for script-written files, the
+  // only note there has been.
+  const fixedReasons = new Set(Object.values(LIVE_REASONS));
+  const checked = opts.noLive ? { claimed: 'self', reason: LIVE_REASONS.off, sessions: [] } : manifest.trust_note ? { claimed: 'self', reason: fixedReasons.has(manifest.trust_note) ? manifest.trust_note : LIVE_REASONS.scripts, sessions: [] } : checkLive(manifest.sessions, targetPaths, { toolIds: manifest.live_tools });
+  // Which session failed, and where, stays on this computer: in the report and the local record.
+  const liveDetail = checked.detail || '';
+  let live = { claimed: checked.claimed, reason: checked.reason, sessions: checked.sessions };
   // A version rebuilt from the transcript that differs from what the hook committed live means the
   // transcript does not match the live record, so the stamp cannot claim Recorded Live.
   if (live.claimed === 'live' && versions.unverified > 0) {
-    live = { claimed: 'self', reason: 'An edit of the artifact does not match its live record.', sessions: [] };
+    live = { claimed: 'self', reason: LIVE_REASONS.versionMismatch, sessions: [] };
   }
 
   const artifactKey = manifest.artifact_key || (manifest.kind === 'doc' ? `doc:${manifest.file}` : `commit:${artifactHash}`);
@@ -642,10 +667,13 @@ export function computeRun(runId, output, opts = {}) {
   }
   payload.understanding = { claims: keyClaims.length, levels: understanding.levels };
   if (understanding.summary.some(Boolean)) payload.understanding.summary = understanding.summary;
-  const scores = { ...computeScores(items, measures), understanding: understandingScore(understanding.levels) };
+  // Scored from the measures as the site receives them (score.mjs scaleMeasure, December 7, 2026),
+  // so a dry run shows the scores the site will compute. The exact counts stay in the record.
+  const scores = { ...computeScores(items, scaleMeasures(measures)), understanding: understandingScore(understanding.levels) };
   return {
     manifest,
     payload,
+    liveDetail,
     scores,
     verified: v,
     rounds: r,
@@ -686,7 +714,7 @@ function report(res, line) {
   }
   const c = res.payload.counts;
   out.push(`Rounds: ${c.rounds}, key ${c.key_rounds}. Sessions: ${c.sessions}. Span: ${c.span_days} day(s).`);
-  out.push(`Trust: ${res.payload.live?.claimed === 'live' ? 'Recorded Live (every producing session matches its live record; the site confirms on submit)' : `Self-scored (${res.payload.live?.reason || 'no live record'})`}`);
+  out.push(`Trust: ${res.payload.live?.claimed === 'live' ? 'Recorded Live (every producing session matches its live record; the site confirms on submit)' : `Self-scored (${res.payload.live?.reason || 'no live record'}${res.liveDetail ? ` ${res.liveDetail}.` : ''})`}`);
   const u = res.understanding || { levels: [], evidence: [], rejected: [] };
   const shown = u.levels.filter((l) => l > 0).length;
   out.push(`Understanding ${fmt(s.understanding)}: ${s.understanding == null ? 'not shown in the record (no evidence is not a low score, because reading on your own leaves no record)' : `evidence on ${shown} of ${u.levels.length} key claims, ${u.levels.reduce((a, l) => a + l, 0)} of ${3 * u.levels.length} points`}`);
@@ -710,19 +738,40 @@ function report(res, line) {
 
 // What the site needs to score and sign a stamp, and nothing more (November 28, 2026): the label,
 // the kind of work, the stamp it replaces and the item summaries stay in the local record.
+// Less again since December 7, 2026 (Karl Wirth). These also stay in the local record only: the
+// commit id (`artifact_ref`); the scorer's model and prompt hash (the version still goes, because
+// the mark shows it); the session, round, key round and day counts (the word count of a document
+// still goes, for the quick approval flag); and the exact measures, which are sent scaled to the
+// two shares the site scores from (score.mjs scaleMeasure). The live claim carries only its three
+// fields, and its reason is one of the fixed sentences in livecheck.mjs.
 export function serverPayload(payload, name) {
-  const { label, work_kind, replaces, show_items, items, ...rest } = payload;
+  const { label, work_kind, replaces, show_items, items, artifact_ref, scorer, counts, measures, live, ...rest } = payload;
   return {
     ...rest,
     items: (items || []).map(({ category, by, weight, turning_point }) => ({ category, by, weight, turning_point })),
+    measures: scaleMeasures(measures),
+    ...(Number.isInteger(counts?.words) ? { counts: { words: counts.words } } : {}),
+    scorer: { version: String(scorer?.version || '') },
+    ...(live ? { live: { claimed: live.claimed, reason: live.reason || '', sessions: live.sessions || [] } } : {}),
     ...(name ? { name } : {}),
   };
 }
 
-const MARK_KEYS = ['proof', 'statement', 'line', 'trailer', 'marks', 'badge_svg'];
-const pickMark = (d) => Object.fromEntries(MARK_KEYS.filter((k) => d && d[k] !== undefined).map((k) => [k, d[k]]));
+// The mark in an answer from the site, checked before anything is saved or written into the
+// person's work (December 7, 2026, lib/markcheck.mjs). `expect` is what this computer knows about
+// the stamp: { id, kind, hash, names }. Stops with a clear message when a check fails.
+function checkedMark(d, expect) {
+  const c = checkMark(d, expect);
+  if (!c.ok) die(refusal(c.reason));
+  return cleanMark(d, c.statement);
+}
+
+const ID_OK = (id) => typeof id === 'string' && /^[0-9A-Za-z]{6,12}$/.test(id);
+const CREATED_OK = (c) => typeof c === 'string' && /^[0-9T:.Z+-]{8,40}$/.test(c);
 
 function recordFile(created, id) {
+  // Both come from the site or an import; neither may name a path outside records/.
+  if (!ID_OK(id) || !CREATED_OK(created)) die('the stamp id or date is not valid');
   return path.join(recordsDir(), `${String(created).replace(/[:.]/g, '-')}-${id}.json`);
 }
 
@@ -732,7 +781,13 @@ function saveRecordAt(file, record) {
 }
 
 async function finalize(runId, outFile, flags) {
-  const output = readJson(path.resolve(outFile));
+  // The scorer's reply, saved unchanged by the agent that launched it (December 7, 2026).
+  let output;
+  try {
+    output = parseAgentJson(fs.readFileSync(path.resolve(outFile), 'utf8'));
+  } catch (e) {
+    die(`cannot read the scorer's output in ${outFile} (${e.message}). Save the scorer's reply to that file unchanged and run finalize again.`);
+  }
   const res = computeRun(runId, output, {
     label: flags.label,
     workKind: flags['work-kind'],
@@ -758,6 +813,7 @@ async function finalize(runId, outFile, flags) {
     unknown: res.unknown,
     ...(res.appWriting ? { app_writing: res.appWriting } : {}),
     versions: res.versions,
+    ...(res.liveDetail ? { live_detail: res.liveDetail } : {}),
     per_file: res.perFile,
     rounds_detail: res.rounds.detail,
     verified_items: res.verified.items,
@@ -772,7 +828,7 @@ async function finalize(runId, outFile, flags) {
     const placeholder = `${apiBase()}/v#<signed statement>`;
     const who = { name: cfg?.name || (cfg?.handle ? `@${cfg.handle}` : ''), status: statusWord(null) };
     const line = res.payload.kind === 'commit' ? trailer(res.scores, placeholder, res.payload.counts, who) : scoreLine(res.scores, placeholder, 'doc', res.payload.counts, who);
-    fs.writeFileSync(path.join(dir, 'record.dry-run.json'), JSON.stringify({ ...record, dry_run: true }, null, 2));
+    fs.writeFileSync(path.join(dir, 'record.dry-run.json'), JSON.stringify({ ...record, dry_run: true }, null, 2), { mode: 0o600 });
     process.stdout.write('DRY RUN: nothing was sent and no file was changed.\n\nPayload that would be POSTed to ' + apiBase() + '/api/stamps (the site keeps none of it):\n');
     process.stdout.write(JSON.stringify(sent, null, 2) + '\n\n');
     process.stdout.write(report(res, line) + '\n');
@@ -788,13 +844,17 @@ async function finalize(runId, outFile, flags) {
   let body = notes.length ? { ...sent, checks: notes } : sent;
   if (res.payload.live?.claimed === 'live') {
     await flushLive();
-    body = { ...body, live: { ...sent.live, sessions: sent.live.sessions.map((s) => ({ ...s, records: recordsForStamp(s.session_id, s.count) ?? undefined })) } };
+    body = { ...body, live: { ...sent.live, sessions: sent.live.sessions.map((s) => ({ ...s, session_id: wireId(s.session_id), records: recordsForStamp(s.session_id, s.count) ?? undefined })) } };
   }
   const resp = await request('POST', '/api/stamps', { body, token: cfg.token });
   if (!resp.ok) die(`POST /api/stamps failed (${resp.status}): ${JSON.stringify(resp.data)}`);
   const d = resp.data || {};
   const id = d.id;
-  const server = d.scores || {};
+  // Nothing from the answer is saved, and nothing is written into the work, until its mark checks
+  // out: signed by didthework, about this text, this kind of work, this id and this name.
+  if (!ID_OK(id)) die(refusal('the stamp id is not valid'));
+  const mark = checkedMark(d, { id, kind: res.payload.kind, hash: res.payload.artifact_hash, names: [cfg.name, cfg.handle ? `@${cfg.handle}` : ''].filter(Boolean) });
+  const server = d.scores && typeof d.scores === 'object' ? d.scores : {};
   const mismatch = Object.keys(res.scores).filter((k) => server[k] !== undefined && server[k] !== res.scores[k]);
   const scores = Object.keys(server).length ? { ...res.scores, ...server } : res.scores;
   record.id = id;
@@ -802,11 +862,11 @@ async function finalize(runId, outFile, flags) {
   record.checks = d.checks || [];
   record.server_scores = server;
   record.trust = d.trust || null;
-  record.name = d.name || '';
+  record.name = mark.statement.name;
   record.status = null;
   record.restamp = Number.isInteger(d.restamp) ? d.restamp : 1;
   record.ticket = d.ticket || null;
-  record.mark = pickMark(d);
+  record.mark = mark;
   const file = recordFile(record.created, id);
   saveRecordAt(file, record);
   // The record now holds everything later commands need; the evidence package goes.
@@ -819,13 +879,13 @@ async function finalize(runId, outFile, flags) {
 
   let line;
   if (res.payload.kind === 'doc') {
-    line = d.line || scoreLine(scores, d.proof, 'doc', res.payload.counts, { name: record.name, status: statusWord(null) });
+    line = mark.line || scoreLine(scores, mark.proof, 'doc', res.payload.counts, { name: record.name, status: statusWord(null) });
     if (record.writes_line) {
       const text = fs.readFileSync(res.manifest.file, 'utf8');
       fs.writeFileSync(res.manifest.file, applyScoreLine(text, line));
     }
   } else {
-    line = d.trailer || trailer(scores, d.proof, res.payload.counts, { name: record.name, status: statusWord(null) });
+    line = mark.trailer || trailer(scores, mark.proof, res.payload.counts, { name: record.name, status: statusWord(null) });
     record.badge = saveBadge(record, res.manifest.repo);
     if (record.badge) saveRecordAt(file, record);
   }
@@ -873,12 +933,51 @@ function needRecord(id) {
   return found;
 }
 
+// The name rule, the same one the site applies (December 7, 2026, Karl Wirth), so a name cannot
+// pass for part of a mark: no separators or symbols, no invisible characters, no mix of alphabets
+// that makes one letter look like another, and none of the words a mark itself uses.
+const NAME_RULE = 'A name is 1 to 60 characters, made of letters from one alphabet, digits, spaces and . \' \u2019 - , and it may not contain "didthework", "signed" or "checked".';
+const SCRIPTS = 'Adlam Ahom Anatolian_Hieroglyphs Arabic Armenian Avestan Balinese Bamum Bassa_Vah Batak Bengali Bhaiksuki Bopomofo Brahmi Braille Buginese Buhid Canadian_Aboriginal Carian Caucasian_Albanian Chakma Cham Cherokee Chorasmian Coptic Cuneiform Cypriot Cypro_Minoan Cyrillic Deseret Devanagari Dives_Akuru Dogra Duployan Egyptian_Hieroglyphs Elbasan Elymaic Ethiopic Garay Georgian Glagolitic Gothic Grantha Greek Gujarati Gunjala_Gondi Gurmukhi Gurung_Khema Han Hangul Hanifi_Rohingya Hanunoo Hatran Hebrew Hiragana Imperial_Aramaic Inscriptional_Pahlavi Inscriptional_Parthian Javanese Kaithi Kannada Katakana Kawi Kayah_Li Kharoshthi Khitan_Small_Script Khmer Khojki Khudawadi Kirat_Rai Lao Latin Lepcha Limbu Linear_A Linear_B Lisu Lycian Lydian Mahajani Makasar Malayalam Mandaic Manichaean Marchen Masaram_Gondi Medefaidrin Meetei_Mayek Mende_Kikakui Meroitic_Cursive Meroitic_Hieroglyphs Miao Modi Mongolian Mro Multani Myanmar Nabataean Nag_Mundari Nandinagari New_Tai_Lue Newa Nko Nushu Nyiakeng_Puachue_Hmong Ogham Ol_Chiki Ol_Onal Old_Hungarian Old_Italic Old_North_Arabian Old_Permic Old_Persian Old_Sogdian Old_South_Arabian Old_Turkic Old_Uyghur Oriya Osage Osmanya Pahawh_Hmong Palmyrene Pau_Cin_Hau Phags_Pa Phoenician Psalter_Pahlavi Rejang Runic Samaritan Saurashtra Sharada Shavian Siddham SignWriting Sinhala Sogdian Sora_Sompeng Soyombo Sundanese Sunuwar Syloti_Nagri Syriac Tagalog Tagbanwa Tai_Le Tai_Tham Tai_Viet Takri Tamil Tangsa Tangut Telugu Thaana Thai Tibetan Tifinagh Tirhuta Todhri Toto Tulu_Tigalari Ugaritic Vai Vithkuqi Wancho Warang_Citi Yezidi Yi Zanabazar_Square'.split(' ');
+let scriptTests = null;
+// The script of one letter: its Unicode script name, '' for Common and Inherited (they belong to
+// every script), 'Other' for a script this version of Node does not know by name.
+function scriptOf(ch) {
+  if (/^[\p{Script=Common}\p{Script=Inherited}]$/u.test(ch)) return '';
+  if (!scriptTests) {
+    scriptTests = [];
+    for (const name of SCRIPTS) {
+      try {
+        scriptTests.push([name, new RegExp(`^\\p{Script=${name}}$`, 'u')]);
+      } catch {
+        // a script newer than this Node
+      }
+    }
+  }
+  for (const [name, re] of scriptTests) if (re.test(ch)) return name;
+  return 'Other';
+}
+
+// null when the name (whitespace already collapsed) is allowed, else the sentence to show.
+export function nameProblem(n) {
+  const chars = [...String(n)];
+  if (chars.length < 1 || chars.length > 60) return NAME_RULE;
+  if (/\p{Cf}/u.test(n) || !/^[\p{L}\p{M}\p{Nd} .'\u2019,-]+$/u.test(n) || !/\p{L}/u.test(n)) return NAME_RULE;
+  // Japanese names mix kanji with kana, and Chinese text mixes Han with Bopomofo, so those count
+  // as one alphabet, as on the site.
+  const eastAsian = (sc) => (['Han', 'Hiragana', 'Katakana', 'Bopomofo'].includes(sc) ? 'Han' : sc);
+  const scripts = new Set(chars.filter((c) => /\p{L}/u.test(c)).map(scriptOf).filter(Boolean).map(eastAsian));
+  if (scripts.size > 1) return NAME_RULE;
+  if (/didthework|signed|checked/i.test(String(n).normalize('NFKC'))) return NAME_RULE;
+  return null;
+}
+
 function setName(name) {
   const cfg = readConfig();
   if (!cfg?.token) die('not registered. Run: dtw register <handle>');
   const n = String(name || '').replace(/\s+/g, ' ').trim();
   if (!n) die('usage: dtw name "Your Name"');
-  if (n.length > 60 || /[\u0000-\u001f\u007f·<>]/.test(n)) die('the name must be 1 to 60 characters, without ·, < or >');
+  const bad = nameProblem(n);
+  if (bad) die(bad);
   writeConfig({ ...cfg, name: n });
   process.stdout.write(`Name set to ${n}. It is kept on this machine and goes on stamps you make from now on.\n`);
 }
@@ -955,6 +1054,12 @@ async function collectSigned(found) {
   if (!r.ok) return false;
   const d = openHeldResult(r.data, found.record.result_key);
   if (!d?.status) return false;
+  // The signed result is checked like the stamp's first answer before the record changes
+  // (December 7, 2026): the mark must be signed by didthework and be about this stamp.
+  const rec = found.record;
+  if (!['sketch', 'draft', 'final'].includes(d.status)) die(refusal('the status is not Sketch, Draft or Final'));
+  const mark = checkedMark(d, { id: rec.id, kind: rec.payload?.kind, hash: rec.payload?.artifact_hash, names: [rec.name, cfg.name, cfg.handle ? `@${cfg.handle}` : ''].filter(Boolean) });
+  if (mark.statement.status !== d.status) die(refusal('the mark does not carry the status that was signed'));
   delete found.record.result_key;
   Object.assign(found.record, {
     status: d.status,
@@ -962,7 +1067,7 @@ async function collectSigned(found) {
     quick_approval: !!d.quick_approval,
     signed_at: d.signed_at || null,
     signature: d.signature || null,
-    mark: pickMark(d),
+    mark,
     ticket: null,
   });
   saveRecordAt(found.path, found.record);
@@ -982,8 +1087,9 @@ function saveBadge(record, repo) {
 }
 
 // git commit --amend arguments for the two trailer lines.
+// Single-quoted, so nothing in the trailer (it carries the name) is run or expanded by the shell.
 function trailerArgs(t) {
-  return String(t).split('\n').map((l) => `--trailer "${l.replace(/"/g, '\\"')}"`).join(' ');
+  return String(t).split('\n').map((l) => `--trailer '${l.replace(/'/g, `'\\''`)}'`).join(' ');
 }
 
 // Rewrite the score line (doc) or print the trailer (commit) from the local record, after picking
@@ -1141,6 +1247,30 @@ function status() {
   if (recs.length && Date.now() - last > 30 * 86400_000) process.stdout.write(`Your stamps live only on this computer${last ? `, and the last backup was on ${cfg.last_export.slice(0, 10)}` : ' and have no backup'}, so run dtw export\n`);
 }
 
+// Delete the account on the site. The handle is typed again so it cannot happen by accident. The
+// stamps, records and marks on this computer stay; only the token and saved name checks go.
+async function deleteAccount(typed) {
+  const cfg = readConfig();
+  if (!cfg?.token) die('not registered, so there is no account to delete');
+  if (typed !== cfg.handle) die(`This deletes your didthework account @${cfg.handle} for good: your passkeys and name checks go, the handle can never be registered again, and you would start over with a new handle. Marks you already made keep working, and your stamps stay on this computer. To go ahead, run: dtw delete-account ${cfg.handle}`);
+  const r = await request('DELETE', '/api/me', { body: { confirm: cfg.handle }, token: cfg.token });
+  // An account with a passkey is deleted on its account page, where the passkey confirms it
+  // (December 7, 2026, Karl Wirth), so a token that got out cannot delete the account. Nothing on
+  // this computer changes until the site no longer knows the token.
+  if (r.status === 403 && r.data?.need_passkey === true) {
+    process.stdout.write(`This account has a passkey, so the deletion is confirmed on your account page. Run dtw open, choose Delete account there, then run dtw delete-account ${cfg.handle} again to clear this computer.\n`);
+    return;
+  }
+  // 401: the token no longer works, which is what the site answers once the account was deleted
+  // on the account page. This computer is cleared the same way as after a deletion made here.
+  const gone = r.status === 401;
+  if (!r.ok && !gone) die(`the account was not deleted (${r.status}): ${r.data?.error || 'no answer from the site'}`);
+  const { token, pending_token, checks, github_check, ...rest } = readConfig();
+  writeConfig({ ...rest, deleted: new Date().toISOString() }, { remove: ['token', 'pending_token'] });
+  if (gone) process.stdout.write(`The site no longer knows @${cfg.handle}, so the account was already deleted. The token and saved name checks were cleared from this computer, and your stamps and records are still in ${dtwHome()}. To use didthework again, run dtw register <a new handle>.\n`);
+  else process.stdout.write(`Deleted @${cfg.handle} from didthework.com. Your stamps and records are still in ${dtwHome()}. To use didthework again, run dtw register <a new handle>.\n`);
+}
+
 // Replace the account token. The new token is made here and saved as pending before the request,
 // so a lost response never locks you out: running dtw rotate again finishes it.
 async function rotate() {
@@ -1168,9 +1298,9 @@ async function check(pos) {
   if (!sub) say(listChecks());
   else if (sub === 'email' && arg) say(await checkEmail(arg));
   else if (sub === 'code' && arg) say(await checkCode(pos.slice(1).join('')));
-  else if (sub === 'github') say(await checkGithub({ say }));
+  else if (sub === 'github') say(await checkGithub({ say, code: arg ? pos.slice(1).join('') : undefined }));
   else if (sub === 'clear') say(await checkClear());
-  else die('usage: dtw check | check github | check email <work address> | check code <code> | check clear');
+  else die('usage: dtw check | check github | check github <code> | check email <work address> | check code <code> | check clear');
 }
 
 async function open() {
@@ -1199,6 +1329,14 @@ async function migrate() {
   const { stamps = [], targets: oldTargets = {}, name = '' } = r.data || {};
   let merged = 0;
   let added = 0;
+  // Every stamp is checked before the first one is saved (December 7, 2026): its id and date are
+  // safe to use in a file name, and its mark is signed by didthework and is about that stamp.
+  if (!Array.isArray(stamps)) die(refusal('the list of stamps is not a list'));
+  const marks = new Map();
+  for (const s of stamps) {
+    if (!s || !ID_OK(s.id) || !CREATED_OK(s.created_at)) die(refusal('a stamp id or date is not valid'));
+    marks.set(s.id, checkedMark(s, { id: s.id, kind: s.kind, hash: s.artifact_hash, names: [s.name, cfg.name, cfg.handle ? `@${cfg.handle}` : ''].filter(Boolean) }));
+  }
   for (const s of stamps) {
     const found = findRecord(s.id);
     const keep = {
@@ -1213,7 +1351,7 @@ async function migrate() {
       signed_at: s.signed_at || null,
       signature: s.signature || null,
       ticket: s.ticket || null,
-      mark: pickMark(s),
+      mark: marks.get(s.id),
       ...(s.superseded_by ? { superseded_by: s.superseded_by } : {}),
     };
     if (found) {
@@ -1257,18 +1395,38 @@ function moveToKeychain() {
 }
 
 // A backup of everything that lives only here: stamp records, name and targets. The token is left
-// out (dtw open and a new token via dtw rotate cover a lost one).
+// out (dtw open and a new token via dtw rotate cover a lost one). Without a file name it goes to
+// the backups folder inside the didthework folder (mode 700), no longer to the Desktop
+// (December 7, 2026, Karl Wirth): the backup holds labels and key claims, and the Desktop is often
+// synced to a cloud drive or shown on a shared screen.
 function exportBackup(file) {
   const cfg = readConfig() || {};
   const day = new Date().toISOString().slice(0, 10);
-  const desktop = path.join(process.env.HOME || '', 'Desktop');
-  const out = path.resolve(file || path.join(fs.existsSync(desktop) && !process.env.DTW_HOME ? desktop : dtwHome(), `didthework-backup-${day}.json`));
+  let out;
+  if (file) out = path.resolve(file);
+  else {
+    const dir = path.join(dtwHome(), 'backups');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+    out = path.join(dir, `didthework-backup-${day}.json`);
+  }
   const records = allRecords();
   const data = { format: 'didthework-backup', version: 1, created: new Date().toISOString(), handle: cfg.handle || '', name: cfg.name || '', targets: cfg.targets || {}, records };
   fs.writeFileSync(out, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
   fs.chmodSync(out, 0o600);
   if (cfg.handle) writeConfig({ ...cfg, last_export: data.created });
   process.stdout.write(`Saved ${records.length} stamp(s), your name and targets to ${out} (mode 600, no token). It holds your labels and key claims, so keep it private.\n`);
+}
+
+// An absolute path to a file (or folder) that exists on this computer.
+function isPath(p, kind) {
+  if (typeof p !== 'string' || !path.isAbsolute(p)) return false;
+  try {
+    const st = fs.statSync(p);
+    return kind === 'folder' ? st.isDirectory() : st.isFile();
+  } catch {
+    return false;
+  }
 }
 
 function importBackup(file) {
@@ -1283,8 +1441,33 @@ function importBackup(file) {
   let added = 0;
   let updated = 0;
   let kept = 0;
-  for (const r of data.records) {
-    if (!r || !ID_RE.test(r.id || '')) continue;
+  let skipped = 0;
+  let dropped = 0;
+  const cfg = readConfig();
+  // A backup is a file from somewhere else, so each record is checked before it is trusted
+  // (December 7, 2026). Its id and date must be safe to use in a file name. Its file and repo are
+  // kept only when they exist on this computer, because dtw line writes the score line into the
+  // one and the badge into the other. Its mark must be signed by didthework and be about that
+  // record, else the record comes in without the mark.
+  for (const raw of data.records) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !ID_OK(raw.id) || (raw.created !== undefined && !CREATED_OK(raw.created))) {
+      skipped++;
+      continue;
+    }
+    const r = { ...raw };
+    if (!isPath(r.file, 'file')) delete r.file;
+    if (!isPath(r.repo, 'folder')) delete r.repo;
+    if (r.mark !== undefined) {
+      const names = [r.name, data.name, cfg?.name, data.handle ? `@${data.handle}` : '', cfg?.handle ? `@${cfg.handle}` : ''].filter((x) => typeof x === 'string' && x);
+      const c = checkMark(r.mark, { id: r.id, kind: r.payload?.kind, hash: r.payload?.artifact_hash, names });
+      if (c.ok) r.mark = cleanMark(r.mark, c.statement);
+      else {
+        delete r.mark;
+        delete r.line;
+        delete r.badge;
+        dropped++;
+      }
+    }
     const found = findRecord(r.id);
     if (!found) {
       const when = [r.created, r.stamped_at].find((x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(x)) || new Date().toISOString();
@@ -1295,7 +1478,6 @@ function importBackup(file) {
       updated++;
     } else kept++;
   }
-  const cfg = readConfig();
   if (cfg) {
     writeConfig({
       ...cfg,
@@ -1303,7 +1485,7 @@ function importBackup(file) {
       ...(Object.keys(cfg.targets || {}).length || !Object.keys(data.targets || {}).length ? {} : { targets: data.targets }),
     });
   }
-  process.stdout.write(`Imported ${added} stamp(s), updated ${updated} that were signed since, kept ${kept} already here.\n`);
+  process.stdout.write(`Imported ${added} stamp(s), updated ${updated} that were signed since, kept ${kept} already here.${skipped ? ` Skipped ${skipped} record(s) whose id or date is not valid.` : ''}${dropped ? ` Dropped the mark from ${dropped} stamp(s) because it is not signed by didthework or does not match its record, so stamp that work again to get a mark.` : ''}\n`);
 }
 
 // ---------------- main ----------------
@@ -1394,13 +1576,14 @@ async function main() {
     else if (cmd === 'open') await open();
     else if (cmd === 'check') await check(pos);
     else if (cmd === 'rotate') await rotate();
+    else if (cmd === 'delete-account') await deleteAccount(pos[0]);
     else if (cmd === 'trends') await trends(flags);
     else if (cmd === 'migrate') await migrate();
     else if (cmd === 'export') exportBackup(pos[0]);
     else if (cmd === 'keychain') moveToKeychain();
     else if (cmd === 'import') importBackup(pos[0]);
     else {
-      process.stdout.write('usage: dtw setup | help | update | register <handle> | name "Your Name" | check [github|email <address>|code <code>|clear] | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | trends | migrate | export [file] | import <file> | keychain\n');
+      process.stdout.write('usage: dtw setup | help | update | register <handle> | name "Your Name" | check [github|email <address>|code <code>|clear] | prepare <file> | prepare <app link> --text <export> | prepare --commit [sha] | prepare --pr <n> | finalize <run-id> <output.json> [--dry-run] | summary <run-id> <file> | sign <id> | line <id> | mark <id> [--format text|markdown|html|slack] | live on|off|flush | nudge on|off | targets [set k t d] | status | open | rotate | delete-account | trends | migrate | export [file] | import <file> | keychain\n');
       if (cmd) process.exit(1);
     }
   } catch (e) {

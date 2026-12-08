@@ -47,7 +47,7 @@ test('weighted thinking shares, measure shares, n/a and headline rounding half u
 
 test('normalization drops a placed mark and a bare didthework link line, and nothing else', () => {
   const body = '# Agreement\n\nTerms.';
-  const placed = `${body}\n\nKarl Wirth · didthework: Thinking 2/5, Writing n/a, Understanding 3/5\nhttps://didthework.com/v#abc.def\n`;
+  const placed = `${body}\n\nKarl Wirth · didthework: Thinking 2/5, Writing n/a, Understanding 3/5\nhttps://didthework.com/v#abc.${'A'.repeat(86)}\n`;
   assert.equal(normalizeArtifact(placed), body);
   assert.equal(normalizeArtifact(`${body}\nSee https://didthework.com/v#abc for proof`), `${body}\nSee https://didthework.com/v#abc for proof`);
   assert.equal(normalizeArtifact('didthework: Thinking about it'), 'didthework: Thinking about it');
@@ -59,8 +59,8 @@ test('normalization: CRLF, trailing whitespace, score lines, blank edges', () =>
   const b = '# Title\nBody line\n';
   assert.equal(hashArtifact(a), hashArtifact(b));
   assert.equal(hashArtifact(b), createHash('sha256').update('# Title\nBody line').digest('hex'));
-  // a raw "didthework · " line is removed even though stripping its trailing space would change it
-  assert.equal(normalizeArtifact('x\ndidthework · \ny'), 'x\ny');
+  // a line that only starts like a score line is kept (December 7, 2026)
+  assert.equal(normalizeArtifact('x\ndidthework · \ny'), 'x\ndidthework ·\ny');
   // only lines that START with the marker are removed; interior blank lines are kept
   assert.equal(normalizeArtifact('a\n\n  didthework · indented\nb'), 'a\n\n  didthework · indented\nb');
   // non-ASCII hashed as UTF-8
@@ -112,7 +112,8 @@ test('same scores and hashes as ../site/src (if present)', async (t) => {
   }
   for (const text of ['a\r\nb  \n\ndidthework · x\n', 'didthework · \n<!-- didthework -->\n\n x \n', '', '\n\n', 'café\t\n',
     'Body\n\nKarl Wirth · didthework: Thinking 2/5, Writing n/a, Understanding 3/5\nhttps://didthework.com/s/cvV329A\n',
-    'B\n*K* · [didthework](https://didthework.com/v#a.b): Thinking 4/5\n_K_ · <https://didthework.com/v#a.b|didthework>: Thinking 1/5\nSigned: K · didthework: Thinking 4/5 · Final\nsee https://didthework.com/s/x\n']) {
+    'B\n*K* · [didthework](https://didthework.com/v#a.b): Thinking 4/5\n_K_ · <https://didthework.com/v#a.b|didthework>: Thinking 1/5\nSigned: K · didthework: Thinking 4/5 · Final\nsee https://didthework.com/s/x\n',
+    `B\n*K* · [didthework](https://didthework.com/v#a.${'A'.repeat(86)}): Thinking 4/5, Writing 1/5\n_K_ · <https://didthework.com/s/cvV329A|didthework>: Thinking 1/5, Building n/a\nSigned: K · didthework: Thinking 4/5, Writing 0/5 · Final\n`]) {
     assert.equal(normalizeArtifact(text), norm.normalizeArtifact(text));
     assert.equal(hashArtifact(text), await norm.hashArtifact(text));
     const { looseArtifact } = await import('../scripts/lib/score.mjs');

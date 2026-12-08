@@ -6,7 +6,7 @@ import path from 'node:path';
 import { FileTracker, diffLines } from './measures.mjs';
 import { normalizeArtifact } from './score.mjs';
 import { isFormTool, renderForm, renderAnswers } from './forms.mjs';
-import { getSalt, contentHash } from './live.mjs';
+import { getSalt, sessionKey, contentHash } from './live.mjs';
 import { editedPath, wikiReadPath, FILE_TOOLS, isWikiEdit, isWikiRead, shellTouch } from './transcript.mjs';
 import { connectorNote, unwrapResult, resultFailed, sentText } from './connector.mjs';
 import { insertStrings, addedTokens } from './appwriting.mjs';
@@ -139,8 +139,19 @@ export function buildEvents(sessions, targets, opts = {}) {
   const trackers = new Map();
   // With live recording on, AI write steps keep the salted hash of the rebuilt file so finalize can
   // check them against the hook's live records.
+  // The hash is keyed per session since December 7, 2026 (live.mjs sessionKey), so it is made with
+  // the key of the session whose record is being read (`current`, set as the stream is walked).
   const salt = getSalt({ create: false });
-  const mac = salt ? (raw) => contentHash(salt, raw) : null;
+  const keys = new Map();
+  let current = null;
+  const keyOf = (si) => {
+    if (!keys.has(si)) {
+      const s = sessions[si - 1];
+      keys.set(si, s ? sessionKey(s.sessionId || path.basename(s.file || '', '.jsonl'), salt) : salt);
+    }
+    return keys.get(si);
+  };
+  const mac = salt ? (raw) => contentHash(keyOf(current), raw) : null;
   for (const [p, info] of targets) trackers.set(p, new FileTracker(p, { kind, parentContent: info?.parentContent, mac }));
   if (conn?.measured) trackers.set(conn.key, new FileTracker(conn.key, { kind }));
   const touchesTarget = (use) => {
@@ -244,6 +255,7 @@ export function buildEvents(sessions, targets, opts = {}) {
   };
 
   for (const r of stream) {
+    current = r.session;
     if (r.hidden) {
       if (r.kind === 'person') for (const tr of trackers.values()) tr.personTurn();
       else if (r.kind === 'snapshot' || r.kind === 'tool_use' || r.kind === 'tool_result') trackOnly(r);
@@ -474,11 +486,13 @@ export function renderChunks(events, { maxChars = 600_000, chunkChars = 80_000, 
 }
 
 export function writePackage(dir, { events, chunks, artifactText, meta }) {
-  fs.mkdirSync(dir, { recursive: true });
+  // The run folder holds conversation excerpts, so the folder (mode 700) and its files (mode 600)
+  // are private even when the didthework folder was made with a looser mode (December 7, 2026).
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const names = chunks.map((c, i) => `evidence-${String(i + 1).padStart(2, '0')}.md`);
-  chunks.forEach((c, i) => fs.writeFileSync(path.join(dir, names[i]), c));
-  fs.writeFileSync(path.join(dir, 'artifact.txt'), wrap(artifactText));
-  fs.writeFileSync(path.join(dir, 'events.json'), JSON.stringify(events, null, 1));
+  chunks.forEach((c, i) => fs.writeFileSync(path.join(dir, names[i]), c, { mode: 0o600 }));
+  fs.writeFileSync(path.join(dir, 'artifact.txt'), wrap(artifactText), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'events.json'), JSON.stringify(events, null, 1), { mode: 0o600 });
   const personCount = events.filter((e) => e.who === 'person' && e.kind !== 'person_edit').length;
   const index = [
     `# didthework evidence package`,
@@ -492,9 +506,10 @@ export function writePackage(dir, { events, chunks, artifactText, meta }) {
     ``,
     `Final artifact (${meta.kind === 'commit' ? 'the commit patch' : 'the document text'}): ${path.join(dir, 'artifact.txt')}`,
     ``,
-    `Write your output to: ${path.join(dir, 'scorer-output.json')}`,
+    // The scorer only reads (December 7, 2026): the agent that launched it saves its reply here.
+    `Your reply is saved by the agent that launched you to: ${path.join(dir, 'scorer-output.json')}`,
     ``,
   ].join('\n');
-  fs.writeFileSync(path.join(dir, 'INDEX.md'), index);
+  fs.writeFileSync(path.join(dir, 'INDEX.md'), index, { mode: 0o600 });
   return names;
 }

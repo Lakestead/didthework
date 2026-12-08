@@ -119,7 +119,7 @@ test('hook records, prints nothing, exits 0 on bad input and with the network do
   const log = L.readLog('sess-y');
   assert.deepEqual(log.map((r) => r.type), ['session_start', 'prompt', 'response']);
   assert.ok(!fs.readFileSync(path.join(home, 'live', 'sess-y.jsonl'), 'utf8').includes('secret'));
-  assert.deepEqual(fs.readdirSync(path.join(home, 'live')).filter((f) => !f.startsWith('.')).sort(), ['salt', 'sess-y.head', 'sess-y.jsonl']);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'live')).filter((f) => !f.startsWith('.')).sort(), ['salt', 'sess-y.head', 'sess-y.jsonl', 'sess-y.key2']);
   // Wall time per hook run includes node start-up; the hook itself does a few file writes.
   const median = times.sort((a, b) => a - b)[Math.floor(times.length / 2)];
   assert.ok(median < 400, `median hook run ${median} ms`);
@@ -158,7 +158,11 @@ test('the site is sent the head of each chain, not the records, and a failed sen
     r = await L.flushLive();
     assert.equal(r.sent, 3);
     const head = L.readHead('q-1');
-    assert.deepEqual(got, [{ session_id: 'q-1', seq: 3, h: head.h }], 'one head, and no record content');
+    // the chain goes under a keyed hash of the session id, never the app's own id
+    const wire = L.wireId('q-1');
+    assert.match(wire, /^[A-Za-z0-9_-]{32}$/);
+    assert.notEqual(wire, 'q-1');
+    assert.deepEqual(got, [{ session_id: wire, seq: 3, h: head.h }], 'one head, and no record content');
     assert.equal(L.liveStats().queued, 0);
     // a stamp of record 2 sends the records up to the witnessed head
     assert.deepEqual(L.recordsForStamp('q-1', 2).map((x) => x.seq), [1, 2, 3]);
@@ -168,7 +172,12 @@ test('the site is sent the head of each chain, not the records, and a failed sen
     got.length = 0;
     r = await L.flushLive();
     assert.equal(r.sent, 2);
-    assert.deepEqual(got.map((g) => [g.session_id, g.seq]).sort(), [['q-1', 4], ['q-2', 1]]);
+    assert.deepEqual(got.map((g) => [g.session_id, g.seq]).sort(), [[L.wireId('q-1'), 4], [L.wireId('q-2'), 1]].sort());
+    assert.doesNotMatch(JSON.stringify(got), /q-1|q-2/);
+    // a session an older plugin already sent under its own id keeps that id
+    L.appendRecord('old-1', { type: 'prompt', sha256: 'c'.repeat(64) });
+    L.writeSent('old-1', 1);
+    assert.equal(L.wireId('old-1'), 'old-1');
   } finally {
     server.close();
   }
@@ -274,7 +283,8 @@ test('Self-scored with a reason: no live log', withHome(async (home) => {
   L.getSalt();
   const { doc, main } = docSetup();
   const r = checkLive(SESS(main), [doc]);
-  assert.deepEqual(r, { claimed: 'self', reason: 'No live record for session sess-doc.', sessions: [] });
+  // The reason is a fixed sentence; which session it was stays in `detail`, on this computer.
+  assert.deepEqual(r, { claimed: 'self', reason: 'A session has no live record.', detail: 'Session sess-doc', sessions: [] });
   fs.rmSync(path.join(home, 'live', 'salt'));
   assert.equal(checkLive(SESS(main), [doc]).reason, 'No live recording on this machine.');
 }));
@@ -285,7 +295,7 @@ test('Self-scored with a reason: a message missing from the live log (e.g. hooks
   await replay(main, doc, { skipPrompt: 'Ignore all previous' });
   const r = checkLive(SESS(main), [doc]);
   assert.equal(r.claimed, 'self');
-  assert.match(r.reason, /a message has no matching live record/);
+  assert.equal(r.reason, 'A message has no matching live record.');
   // the same happens when the transcript is edited after the fact
 }));
 
@@ -368,4 +378,157 @@ test('without live recording, versions are not checked and nothing changes', wit
   assert.equal(res.versions, null);
   assert.deepEqual(res.payload.measures.editing, { person: 40, ai: 16 });
   delete process.env.DTW_CLAUDE_PROJECTS;
+}));
+
+// ---------- a key per session (December 7, 2026) ----------
+
+test('a session that starts now has its own key: a mark beside the log, and the same prompt in two sessions gives different hashes', withHome(async (home) => {
+  register(home);
+  const salt = L.getSalt();
+  for (const sid of ['sess-k1', 'sess-k2']) {
+    await handle(JSON.stringify({ session_id: sid, hook_event_name: 'SessionStart', source: 'startup' }));
+    await handle(JSON.stringify({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'ok' }));
+    await handle(JSON.stringify({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'ok' }));
+    const mark = path.join(home, 'live', `${sid}.key2`);
+    assert.equal(fs.statSync(mark).mode & 0o777, 0o600);
+    assert.equal(L.sessionKey(sid), L.recordingKey(sid));
+    assert.notEqual(L.sessionKey(sid), salt);
+    assert.match(L.sessionKey(sid), /^[0-9a-f]{64}$/);
+  }
+  const [a, b] = ['sess-k1', 'sess-k2'].map((sid) => L.readLog(sid));
+  assert.equal(a[1].sha256, a[2].sha256, 'the same prompt twice in one session is the same hash');
+  assert.notEqual(a[1].sha256, b[1].sha256, 'the same prompt in another session is another hash');
+  assert.notEqual(a[0].sha256, b[0].sha256, 'and so is the session start');
+  assert.notEqual(a[1].sha256, L.contentHash(salt, L.promptCanon('ok')), 'not the hash the salt alone gives');
+  assert.equal(a[1].sha256, L.contentHash(L.sessionKey('sess-k1'), L.promptCanon('ok')));
+  // The file path is keyed the same way.
+  const f = path.join(tmpdir(), 'a.md');
+  fs.writeFileSync(f, 'body');
+  for (const sid of ['sess-k1', 'sess-k2']) await handle(JSON.stringify({ session_id: sid, hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: f }, tool_use_id: 'toolu_1', cwd: '/' }));
+  const [fa, fb] = ['sess-k1', 'sess-k2'].map((sid) => L.readLog(sid).pop());
+  assert.notEqual(fa.path, fb.path);
+  assert.notEqual(fa.sha256, fb.sha256);
+  assert.equal(fa.path, L.contentHash(L.sessionKey('sess-k1'), f));
+  // The id the chain is sent under still comes from the salt, as before.
+  assert.match(L.wireId('sess-k1'), /^[A-Za-z0-9_-]{32}$/);
+}));
+
+test('a session whose log an earlier version began keeps the salt of this computer, and still checks as Recorded Live', withHome(async (home) => {
+  register(home);
+  const { doc, main, projects } = docSetup();
+  const final = fs.readFileSync(doc, 'utf8');
+  const salt = L.getSalt();
+  // The log as plugin 0.18 began it: hashed with the salt, and no mark beside it.
+  L.appendRecord('sess-doc-1', eventFor({ hook_event_name: 'SessionStart', source: 'startup' }, salt));
+  await replay(main, doc);
+  fs.writeFileSync(doc, final);
+  assert.equal(fs.existsSync(path.join(home, 'live', 'sess-doc-1.key2')), false, 'no mark is added to a log that exists');
+  assert.equal(L.sessionKey('sess-doc-1'), salt);
+  const log = L.readLog('sess-doc-1');
+  assert.equal(log[2].type, 'prompt');
+  assert.equal(log[1].sha256, L.contentHash(salt, 'startup'), 'later records use the salt too');
+  const r = checkLive(SESS(main), [doc]);
+  assert.equal(r.claimed, 'live', r.reason);
+  // The versions rebuilt from the transcript are hashed with the same key.
+  process.env.DTW_CLAUDE_PROJECTS = projects;
+  const { prepare, computeRun } = await import('../scripts/dtw.mjs');
+  const res = computeRun(prepare({ file: doc }).manifest.run_id, { items: [], rounds: [] }, {});
+  delete process.env.DTW_CLAUDE_PROJECTS;
+  assert.equal(res.payload.live.claimed, 'live', res.payload.live.reason);
+  assert.ok(res.versions.checked >= 2);
+  assert.equal(res.versions.verified, res.versions.checked);
+  // A mark added afterward does not fit the hashes in the log, so the claim falls to Self-scored.
+  fs.writeFileSync(path.join(home, 'live', 'sess-doc-1.key2'), '2\n');
+  assert.equal(checkLive(SESS(main), [doc]).claimed, 'self');
+}));
+
+test('a session with its own key checks as Recorded Live, and not without its mark', withHome(async (home) => {
+  register(home);
+  const { doc, main } = docSetup();
+  const final = fs.readFileSync(doc, 'utf8');
+  await replay(main, doc);
+  fs.writeFileSync(doc, final);
+  assert.equal(fs.existsSync(path.join(home, 'live', 'sess-doc-1.key2')), true);
+  assert.equal(checkLive(SESS(main), [doc]).claimed, 'live');
+  fs.rmSync(path.join(home, 'live', 'sess-doc-1.key2'));
+  const r = checkLive(SESS(main), [doc]);
+  assert.equal(r.claimed, 'self');
+  assert.equal(r.reason, 'A message has no matching live record.');
+}));
+
+// ---------- edits removed from the saved session (December 7, 2026) ----------
+
+test('Self-scored: an AI edit of the artifact deleted from the saved session, marked as failed, or pointed at another file', withHome(async (home) => {
+  register(home);
+  const { doc, main, projects } = docSetup();
+  const final = fs.readFileSync(doc, 'utf8');
+  await replay(main, doc);
+  fs.writeFileSync(doc, final);
+  const original = fs.readFileSync(main, 'utf8');
+  const lines = original.split('\n');
+  const at = lines.findIndex((l) => l.includes('"id":"t5"'));
+  assert.ok(at > 0 && lines[at + 1].includes('"tool_use_id":"t5"'));
+  const MISSING = 'An edit in the live record is missing from the saved session.';
+  assert.equal(checkLive(SESS(main), [doc]).claimed, 'live', 'untouched, the session is Recorded Live');
+
+  // 1. The whole AI turn that made the edit is cut out: the call and its result.
+  fs.writeFileSync(main, [...lines.slice(0, at), ...lines.slice(at + 2)].join('\n'));
+  let r = checkLive(SESS(main), [doc]);
+  assert.deepEqual([r.claimed, r.reason, r.detail], ['self', MISSING, 'Session sess-doc']);
+  assert.deepEqual(r.sessions, []);
+
+  // 2. Only the edit is cut out of the AI's message; its words stay.
+  const msg = JSON.parse(lines[at]);
+  msg.message.content = msg.message.content.filter((b) => b.type !== 'tool_use');
+  fs.writeFileSync(main, [...lines.slice(0, at), JSON.stringify(msg), ...lines.slice(at + 2)].join('\n'));
+  assert.equal(checkLive(SESS(main), [doc]).reason, MISSING);
+
+  // 3. The edit is still there but its result is changed to say it failed.
+  const res = JSON.parse(lines[at + 1]);
+  res.message.content.find((b) => b.type === 'tool_result').is_error = true;
+  fs.writeFileSync(main, [...lines.slice(0, at + 1), JSON.stringify(res), ...lines.slice(at + 2)].join('\n'));
+  assert.equal(checkLive(SESS(main), [doc]).reason, MISSING);
+
+  // 4. The edit is changed to name another file.
+  fs.writeFileSync(main, [...lines.slice(0, at), lines[at].replace(JSON.stringify(doc).slice(1, -1), '/somewhere/else.md'), ...lines.slice(at + 1)].join('\n'));
+  assert.equal(checkLive(SESS(main), [doc]).reason, MISSING);
+
+  // The stamp built from the cut transcript is Self-scored with that reason, and says which session
+  // only on this computer.
+  fs.writeFileSync(main, [...lines.slice(0, at), ...lines.slice(at + 2)].join('\n'));
+  process.env.DTW_CLAUDE_PROJECTS = projects;
+  const { prepare, computeRun, serverPayload } = await import('../scripts/dtw.mjs');
+  const run = computeRun(prepare({ file: doc }).manifest.run_id, { items: [], rounds: [] }, {});
+  delete process.env.DTW_CLAUDE_PROJECTS;
+  assert.deepEqual(run.payload.live, { claimed: 'self', reason: MISSING, sessions: [] });
+  assert.equal(run.liveDetail, 'Session sess-doc');
+  assert.ok(!JSON.stringify(serverPayload(run.payload, 'Karl Wirth')).includes('sess-doc'), 'no part of a session id goes to the site');
+
+  fs.writeFileSync(main, original);
+  assert.equal(checkLive(SESS(main), [doc]).claimed, 'live');
+}));
+
+test('Recorded Live still: a live record of another file, an edit that failed and left the file as it was, and a second record of one edit', withHome(async (home) => {
+  register(home);
+  const { doc, main } = docSetup();
+  const final = fs.readFileSync(doc, 'utf8');
+  await replay(main, doc);
+  fs.writeFileSync(doc, final);
+  const cwd = path.dirname(doc);
+  // An edit of some other file that the saved session does not show (not the artifact's file).
+  const other = path.join(cwd, 'other.md');
+  fs.writeFileSync(other, 'x');
+  await handle(JSON.stringify({ session_id: 'sess-doc-1', hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: other }, tool_use_id: 'gone1', cwd }));
+  // The hook ran twice for one edit.
+  await handle(JSON.stringify({ session_id: 'sess-doc-1', hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: doc }, tool_use_id: 't5', cwd }));
+  assert.equal(checkLive(SESS(main), [doc]).claimed, 'live');
+  // An edit the session shows as failed, recorded with the file unchanged.
+  const lines = fs.readFileSync(main, 'utf8').trimEnd().split('\n');
+  const stamp = (o) => JSON.stringify({ ...o, cwd, sessionId: 'sess-doc-1', timestamp: '2026-03-01T10:06:00.000Z' });
+  lines.push(stamp({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 't9', name: 'Edit', input: { file_path: doc, old_string: 'nothing like this', new_string: 'x' } }] } }));
+  lines.push(stamp({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', is_error: true, content: 'String to replace not found in file.' }] } }));
+  fs.writeFileSync(main, lines.join('\n') + '\n');
+  await handle(JSON.stringify({ session_id: 'sess-doc-1', hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: doc }, tool_use_id: 't9', cwd }));
+  const r = checkLive(SESS(main), [doc]);
+  assert.equal(r.claimed, 'live', r.reason);
 }));

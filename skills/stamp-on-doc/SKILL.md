@@ -14,7 +14,7 @@ When you have just finished a document the person will keep or share:
 
 3. **If they say yes,** follow the `stamp <file>` steps of the didthework `dtw` skill, using the CLI `node "${CLAUDE_PLUGIN_ROOT}/scripts/dtw.mjs"`:
    - `prepare <file>`, show the sessions, message count and estimated tokens, and confirm
-   - launch the `didthework:scorer` subagent with only the INDEX.md path
+   - launch the `didthework:scorer` subagent with only the INDEX.md path, and save its whole reply unchanged to `scorer-output.json` next to INDEX.md
    - `finalize <run-id> <scorer-output.json> --dry-run`, show the scores
    - on approval, finalize without `--dry-run` (it writes the score line at the end of the file), offer `sign <id>` (opens the sign page) and wait until they say they signed or chose not to
    - run `line <id>` to refresh the score line with the status

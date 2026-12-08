@@ -216,6 +216,51 @@ test('Codex: an edited rollout no longer matches the live record', withEnv(async
   assert.match(res.payload.live.reason, /does not match its live record/);
 }));
 
+// ---------- edits removed from the saved session (December 7, 2026) ----------
+
+test('Codex: an edit cut out of the rollout is noticed, for an edit of one file and of several', withEnv(async (home) => {
+  const { doc, rollout } = await codexSession(home);
+  const MISSING = 'An edit in the live record is missing from the saved session.';
+  const original = fs.readFileSync(rollout, 'utf8');
+  assert.equal(checkLive([{ file: rollout, sessionId: SID }], [doc]).claimed, 'live');
+  // exec-2 changed only the document, so its live record carries the call id as it is.
+  const cut = (id) => original.split('\n').filter((l) => !l.includes(`"id":"${id}"`)).join('\n');
+  assert.notEqual(cut('exec-2'), original);
+  fs.writeFileSync(rollout, cut('exec-2'));
+  let r = checkLive([{ file: rollout, sessionId: SID }], [doc]);
+  assert.deepEqual([r.claimed, r.reason], ['self', MISSING]);
+  assert.equal(r.detail, `Session ${SID.slice(0, 8)}`);
+  // exec-1 changed two files, so the document's record is "exec-1-2" (its rank among the paths).
+  assert.equal(L.readLog(SID).find((x) => x.type === 'file').ref, 'exec-1-2');
+  fs.writeFileSync(rollout, cut('exec-1'));
+  r = checkLive([{ file: rollout, sessionId: SID }], [doc]);
+  assert.deepEqual([r.claimed, r.reason], ['self', MISSING]);
+  // The edit kept, but the other file of the same call dropped from it: the id no longer fits.
+  fs.writeFileSync(rollout, original.replace(/,"[^"]*notes\.md":\{[^}]*\}/, ''));
+  assert.notEqual(fs.readFileSync(rollout, 'utf8'), original);
+  r = checkLive([{ file: rollout, sessionId: SID }], [doc]);
+  assert.equal(r.claimed, 'self');
+  fs.writeFileSync(rollout, original);
+  assert.equal(checkLive([{ file: rollout, sessionId: SID }], [doc]).claimed, 'live');
+}));
+
+test('Codex: a patch that deletes the document and one that puts it back leave the session Recorded Live', withEnv(async (home) => {
+  const { doc, rollout, v3 } = await codexSession(home);
+  const work = path.dirname(doc);
+  const hook = (o) => handle(JSON.stringify({ session_id: SID, cwd: work, transcript_path: '/x', ...o }));
+  fs.rmSync(doc);
+  await hook({ hook_event_name: 'PostToolUse', tool_name: 'apply_patch', tool_use_id: 'exec-3', tool_input: { command: `*** Begin Patch\n*** Delete File: ${doc}\n*** End Patch` } });
+  fs.writeFileSync(doc, v3);
+  await hook({ hook_event_name: 'PostToolUse', tool_name: 'apply_patch', tool_use_id: 'exec-4', tool_input: { command: `*** Begin Patch\n*** Add File: ${doc}\n+${v3.trimEnd().split('\n').join('\n+')}\n*** End Patch` } });
+  fs.appendFileSync(rollout, [
+    item('2026-11-17T08:02:00Z', { type: 'FileChange', id: 'exec-3', status: 'completed', changes: { [doc]: { type: 'delete' } } }),
+    item('2026-11-17T08:02:01Z', { type: 'FileChange', id: 'exec-4', status: 'completed', changes: { [doc]: { type: 'add', content: v3 } } }),
+  ].join('\n') + '\n');
+  assert.deepEqual(L.readLog(SID).slice(-2).map((x) => x.ref), ['exec-3', 'exec-4']);
+  const r = checkLive([{ file: rollout, sessionId: SID }], [doc]);
+  assert.equal(r.claimed, 'live', r.reason);
+}));
+
 // ---------- scorer run ----------
 
 test('Codex scorer: fixed prompt, isolated run, model from config', () => {
@@ -223,7 +268,7 @@ test('Codex scorer: fixed prompt, isolated run, model from config', () => {
   assert.doesNotMatch(p, /^---/);
   assert.match(p, /Score the evidence package at \/tmp\/run\/INDEX.md/);
   const a = codexArgs('/tmp/run/INDEX.md');
-  for (const flag of ['--ephemeral', '--skip-git-repo-check', 'hooks', 'project_doc_max_bytes=0', 'workspace-write', '/tmp/run']) assert.ok(a.includes(flag), flag);
+  for (const flag of ['--ephemeral', '--skip-git-repo-check', 'hooks', 'project_doc_max_bytes=0', 'read-only', '/tmp/run', '/tmp/run/scorer-reply.txt']) assert.ok(a.includes(flag), flag);
   assert.equal(configModel('model = "gpt-x"\n[profiles.a]\nmodel = "other"\n'), 'gpt-x');
   assert.equal(configModel('[profiles.a]\nmodel = "other"\n'), null);
   const m = codexArgs('/tmp/run/INDEX.md', { model: 'gpt-6.2-sol' });
@@ -240,8 +285,9 @@ test('Codex scorer: fast tier by default, retried once on the Codex default if i
   fs.writeFileSync(path.join(dir, 'INDEX.md'), '# x\n');
   const log = path.join(dir, 'calls.log');
   const fake = path.join(dir, 'codex');
-  // Fails (writes nothing) when given -m gpt-6.2-sol; succeeds otherwise.
-  fs.writeFileSync(fake, `#!/bin/sh\necho "$@" >> "${log}"\ncase "$*" in *"-m gpt-6.2-sol"*) exit 1;; esac\necho '{}' > "${dir}/scorer-output.json"\n`, { mode: 0o755 });
+  // Fails (replies nothing) when given -m gpt-6.2-sol; otherwise Codex writes the scorer's reply,
+  // here in a code fence, to the file named after -o, and the script saves it as the output.
+  fs.writeFileSync(fake, `#!/bin/sh\necho "$@" >> "${log}"\ncase "$*" in *"-m gpt-6.2-sol"*) exit 1;; esac\nout=""; prev=""; for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done\nprintf '\\140\\140\\140json\\n{"items":[]}\\n\\140\\140\\140\\n' > "$out"\n`, { mode: 0o755 });
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'codex-score.mjs');
   const r = spawnSync('node', [script, path.join(dir, 'INDEX.md'), '--codex', fake], { encoding: 'utf8', env: { ...process.env, DTW_CODEX_MODEL: '' } });
   assert.equal(r.status, 0, r.stderr);
@@ -249,6 +295,11 @@ test('Codex scorer: fast tier by default, retried once on the Codex default if i
   assert.equal(calls.length, 2);
   assert.match(calls[0], /-m gpt-6\.2-sol/);
   assert.doesNotMatch(calls[1], / -m /);
+  assert.match(calls[1], /-s read-only/, 'the scorer runs in a read-only sandbox');
+  const { parseAgentJson } = await import('../scripts/lib/verify.mjs');
+  assert.deepEqual(parseAgentJson(fs.readFileSync(path.join(dir, 'scorer-output.json'), 'utf8')), { items: [] }, 'the reply is saved as the output');
+  assert.equal(fs.existsSync(path.join(dir, 'scorer-reply.txt')), false);
+  assert.equal(fs.statSync(path.join(dir, 'scorer-output.json')).mode & 0o777, 0o600);
   fs.rmSync(path.join(dir, 'scorer-output.json'));
   fs.writeFileSync(log, '');
   const r2 = spawnSync('node', [script, path.join(dir, 'INDEX.md'), '--codex', fake, '--model', 'gpt-6.2-sol'], { encoding: 'utf8' });

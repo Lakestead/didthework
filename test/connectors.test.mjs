@@ -422,7 +422,7 @@ test('connector live: the hook records a salted hash of each connector call\'s n
     assert.equal(rec.path, '');
     // key order does not matter; the input is hashed, not the result
     const reordered = { operations: [{ text: 'Secret clause', index: 1, type: 'insert_text' }], document_id: DOC };
-    assert.equal(rec.sha256, L.contentHash(L.getSalt(), L.toolCanon(GW('batch_update_doc'), reordered)));
+    assert.equal(rec.sha256, L.contentHash(L.sessionKey('s1'), L.toolCanon(GW('batch_update_doc'), reordered)));
     const raw = fs.readFileSync(path.join(L.liveDir(), 's1.jsonl'), 'utf8');
     assert.ok(!raw.includes('Secret') && !raw.includes('whole doc') && !raw.includes(DOC), 'no text and no ids beyond the tool id');
   });

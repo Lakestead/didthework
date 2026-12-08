@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 
 export const FIX = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures');
 
@@ -69,3 +70,47 @@ export function commitSetup() {
   return { repo, projects };
 }
 
+
+// ---- marks signed like the site signs them (December 7, 2026) ----
+// The plugin checks every mark the site sends against a pinned didthework key. A fake site in a
+// test signs with this test key instead, and the CLI honours it only for a server on this
+// computer, when DTW_TEST_MARK_KEY names it (MARK_ENV below goes into the CLI's environment).
+const markPair = crypto.generateKeyPairSync('ed25519');
+export const MARK_ENV = { DTW_TEST_MARK_KEY: `test:${markPair.publicKey.export({ format: 'jwk' }).x}` };
+export const HASH = 'a'.repeat(64);
+
+const canonical = (v) =>
+  v === null || typeof v !== 'object'
+    ? JSON.stringify(v)
+    : Array.isArray(v)
+      ? `[${v.map(canonical).join(',')}]`
+      : `{${Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+
+// A signed token "<statement>.<signature>" for any statement, with the test key unless another is given.
+export function signToken(statement, privateKey = markPair.privateKey) {
+  const body = Buffer.from(canonical(statement), 'utf8').toString('base64url');
+  return `${body}.${crypto.sign(null, Buffer.from(body, 'ascii'), privateKey).toString('base64url')}`;
+}
+
+// Everything the site returns for a mark: { proof, statement, line, trailer, marks, badge_svg }.
+export function signedMark({ origin = 'https://didthework.com', id, kind = 'doc', h = HASH, name = '@tester', status = null, thinking = 4, doing = 1, understanding, keyId = 'test', privateKey } = {}) {
+  const statement = { v: 1, key: keyId, id, kind, h, name, date: '2026-11-28', t: thinking, w: doing, status, trust: 'self', sv: '0.5.0', ...(understanding === undefined ? {} : { u: understanding }) };
+  const proof = `${origin}/v#${signToken(statement, privateKey)}`;
+  const word = { sketch: 'Sketch', draft: 'Draft', final: 'Final' }[status] || 'Not signed';
+  const second = kind === 'commit' ? 'Building' : 'Writing';
+  const u = understanding === undefined ? '' : ` · Understanding ${understanding}`;
+  const tail = `Thinking ${thinking}/5, ${second} ${doing}/5${status ? ` · ${word}` : ''}`;
+  return {
+    proof,
+    statement,
+    line: `didthework · ${name} · Thinking ${thinking} · ${second} ${doing}${u} · ${word} · ${proof}`,
+    trailer: `Did-The-Work: ${name} · Thinking ${thinking} · Building ${doing}${u} · ${word}\nDid-The-Work-Proof: ${proof}`,
+    marks: {
+      text: `${status ? 'Signed: ' : ''}${name} · didthework: ${tail}\n${proof}`,
+      markdown: `*${name}* · [didthework](${proof}): ${tail}`,
+      html: `<span style="font-family:Georgia,serif"><a href="${proof}" style="text-decoration:none">didthework</a> ${tail}</span>`,
+      slack: `_${name}_ · <${proof}|didthework>: ${tail}`,
+    },
+    badge_svg: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="28"></svg>',
+  };
+}

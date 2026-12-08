@@ -8,7 +8,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { tmpdir } from './helpers.mjs';
+import { tmpdir, signedMark, MARK_ENV, HASH } from './helpers.mjs';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'dtw.mjs');
 const run = (args, env) => new Promise((resolve) => execFile('node', [CLI, ...args], { env: { ...process.env, ...env } }, (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr })));
@@ -83,7 +83,7 @@ test('line for a commit: two trailer lines and the badge saved in the repository
   try {
     const r = await run(['line', ID], { DTW_HOME: h, DTW_API: api });
     assert.equal(r.code, 0, r.stderr);
-    assert.match(r.stdout, /--trailer "Did-The-Work: K · Thinking 3 · Building 2 · Draft" --trailer "Did-The-Work-Proof: https:\/\/didthework\.com\/v#/);
+    assert.match(r.stdout, /--trailer 'Did-The-Work: K · Thinking 3 · Building 2 · Draft' --trailer 'Did-The-Work-Proof: https:\/\/didthework\.com\/v#[A-Za-z0-9_.-]+'\n/);
     const badge = path.join(repo, '.didthework', 'badge.svg');
     assert.ok(fs.existsSync(badge));
     assert.match(fs.readFileSync(badge, 'utf8'), /^<svg /);
@@ -110,14 +110,17 @@ test('a stamp from before plugin 0.11.0 points to dtw migrate', async () => {
 test('migrate: copies old stamps home with their marks and tickets, keeps old targets and name, then deletes them from the site', async () => {
   const OLD = 'OldOldOldOld';
   const h = home([{ id: ID, created: '2026-11-20T00:00:00Z', key_claims: ['A claim'], payload: { kind: 'doc', label: 'Consulting agreement' }, url: 'https://didthework.com/s/AbCdEfGhIjKl' }]);
+  // The site signs each stamp's mark about that stamp, and the plugin checks it before saving.
+  const mine0 = signedMark({ id: ID, name: 'Test Person' });
+  const old0 = signedMark({ id: OLD, name: 'Test Person', status: 'draft' });
   let deleted = false;
   let deletedIds = null;
   const legacy = {
-    name: 'Karl Wirth',
+    name: 'Test Person',
     targets: { plan: { thinking: 4, doing: 2 } },
     stamps: [
-      { id: ID, kind: 'doc', label: 'Consulting agreement', created_at: '2026-11-20T00:00:00Z', scores: { thinking: 3 }, counts: {}, name: 'Karl Wirth', trust: { level: 'self', reason: '' }, status: null, ticket: 'tk.mac', ...MARK },
-      { id: OLD, kind: 'doc', label: 'notes.md', work_kind: 'plan', created_at: '2026-11-18T00:00:00Z', scores: { thinking: 2 }, counts: { rounds: 2 }, name: 'Karl Wirth', trust: { level: 'self', reason: '' }, status: 'draft', signed_at: '2026-11-18T01:00:00Z', signature: { x: 1 }, ticket: null, ...MARK },
+      { id: ID, kind: 'doc', artifact_hash: HASH, label: 'Consulting agreement', created_at: '2026-11-20T00:00:00Z', scores: { thinking: 3 }, counts: {}, name: 'Test Person', trust: { level: 'self', reason: '' }, status: null, ticket: 'tk.mac', ...mine0 },
+      { id: OLD, kind: 'doc', artifact_hash: HASH, label: 'notes.md', work_kind: 'plan', created_at: '2026-11-18T00:00:00Z', scores: { thinking: 2 }, counts: { rounds: 2 }, name: 'Test Person', trust: { level: 'self', reason: '' }, status: 'draft', signed_at: '2026-11-18T01:00:00Z', signature: { x: 1 }, ticket: null, ...old0 },
     ],
   };
   const { s, seen, api } = await listen((req, res, body) => {
@@ -130,7 +133,7 @@ test('migrate: copies old stamps home with their marks and tickets, keeps old ta
     }
     return false;
   });
-  const env = { DTW_HOME: h, DTW_API: api };
+  const env = { DTW_HOME: h, DTW_API: api, ...MARK_ENV };
   try {
     const r = await run(['migrate'], env);
     assert.equal(r.code, 0, r.stderr);
@@ -141,13 +144,13 @@ test('migrate: copies old stamps home with their marks and tickets, keeps old ta
     assert.equal(files.length, 2);
     const mine = JSON.parse(fs.readFileSync(path.join(h, 'records', files.find((f) => f.endsWith(ID + '.json'))), 'utf8'));
     assert.equal(mine.ticket, 'tk.mac');
-    assert.equal(mine.mark.proof, PROOF);
+    assert.equal(mine.mark.proof, mine0.proof);
     assert.deepEqual(mine.key_claims, ['A claim'], 'local fields are kept');
     const old = JSON.parse(fs.readFileSync(path.join(h, 'records', files.find((f) => f.endsWith(OLD + '.json'))), 'utf8'));
     assert.equal(old.payload.label, 'notes.md');
     assert.equal(old.status, 'draft');
     const cfg = JSON.parse(fs.readFileSync(path.join(h, 'config.json'), 'utf8'));
-    assert.equal(cfg.name, 'Karl Wirth');
+    assert.equal(cfg.name, 'Test Person');
     assert.deepEqual(cfg.targets, { plan: { thinking: 4, doing: 2 } });
     // sign now works from the ticket
     const sg = await run(['sign', ID, '--print'], env);
@@ -156,7 +159,7 @@ test('migrate: copies old stamps home with their marks and tickets, keeps old ta
     // running it again is harmless
     const again = await run(['migrate'], env);
     assert.equal(again.code, 0, again.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(h, 'config.json'), 'utf8')).name, 'Karl Wirth');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h, 'config.json'), 'utf8')).name, 'Test Person');
   } finally {
     s.close();
   }
@@ -208,7 +211,8 @@ test('rotate: new token made locally, saved as pending first, finished on retry 
 });
 
 test('export and import: stamps, name and targets, never the token; a newer signed record wins', async () => {
-  const h = home([{ id: ID, created: '2026-11-27T00:00:00Z', status: null, ticket: 'tk.mac', payload: { kind: 'doc', label: 'Plan' }, mark: MARK }]);
+  const good = signedMark({ id: ID, name: 'K W' });
+  const h = home([{ id: ID, created: '2026-11-27T00:00:00Z', status: null, ticket: 'tk.mac', name: 'K W', payload: { kind: 'doc', label: 'Plan', artifact_hash: HASH }, mark: good }]);
   const cfgPath = path.join(h, 'config.json');
   fs.writeFileSync(cfgPath, JSON.stringify({ handle: 'tester', token: TOKEN, name: 'K W', targets: { plan: { thinking: 4, doing: 2 } } }), { mode: 0o600 });
   const file = path.join(h, 'backup.json');
@@ -223,21 +227,24 @@ test('export and import: stamps, name and targets, never the token; a newer sign
   assert.ok(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).last_export);
   // a fresh machine
   const h2 = home();
-  const im = await run(['import', file], { DTW_HOME: h2 });
+  // The backup's marks are checked on the way in; the test key counts only with a site on this computer.
+  const env2 = { DTW_HOME: h2, DTW_API: 'http://127.0.0.1:9', ...MARK_ENV };
+  const im = await run(['import', file], env2);
   assert.equal(im.code, 0, im.stderr);
   assert.match(im.stdout, /Imported 1 stamp/);
+  assert.doesNotMatch(im.stdout, /Dropped|Skipped/);
   const cfg2 = JSON.parse(fs.readFileSync(path.join(h2, 'config.json'), 'utf8'));
   assert.equal(cfg2.name, 'K W');
   assert.deepEqual(cfg2.targets, { plan: { thinking: 4, doing: 2 } });
-  const m = await run(['mark', ID], { DTW_HOME: h2, DTW_API: 'http://127.0.0.1:9' });
-  assert.ok(m.stdout.includes(PROOF), m.stderr);
+  const m = await run(['mark', ID], env2);
+  assert.ok(m.stdout.includes(good.proof), m.stderr);
   // an unsigned backup never overwrites a record signed since
   const f = fs.readdirSync(path.join(h2, 'records'))[0];
   const signed = { ...JSON.parse(fs.readFileSync(path.join(h2, 'records', f), 'utf8')), status: 'final', ticket: null };
   fs.writeFileSync(path.join(h2, 'records', f), JSON.stringify(signed));
-  assert.match((await run(['import', file], { DTW_HOME: h2 })).stdout, /kept 1 already here/);
+  assert.match((await run(['import', file], env2)).stdout, /kept 1 already here/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(h2, 'records', f), 'utf8')).status, 'final');
-  assert.notEqual((await run(['import', path.join(h2, 'config.json')], { DTW_HOME: h2 })).code, 0, 'not a backup');
+  assert.notEqual((await run(['import', path.join(h2, 'config.json')], env2)).code, 0, 'not a backup');
 });
 
 test('a signed result the site held encrypted is opened with the key from the sign link', async () => {

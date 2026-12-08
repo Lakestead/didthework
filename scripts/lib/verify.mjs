@@ -304,3 +304,15 @@ export function verifyUnderstanding(output, events, verified) {
   }
   return { levels, evidence, rejected, raised };
 }
+
+// The JSON object in a scorer's or summary judge's reply. Those agents only read (December 7,
+// 2026), and the agent that launched them saves the reply unchanged, so a reply wrapped in a code
+// fence is still read. Throws when the reply holds no JSON object.
+export function parseAgentJson(text) {
+  let t = String(text ?? '').replace(/^\uFEFF/, '').trim();
+  const fence = /^```[A-Za-z]*\s*\n([\s\S]*?)\n```$/.exec(t);
+  if (fence) t = fence[1].trim();
+  const v = JSON.parse(t);
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('not a JSON object');
+  return v;
+}

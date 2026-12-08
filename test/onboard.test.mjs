@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { tmpdir } from './helpers.mjs';
 
-const ENV_KEYS = ['DTW_HOME', 'DTW_API', 'DTW_PLUGIN_DIR', 'DTW_UPDATE_NO_INSTALL', 'DTW_LIVE'];
+const ENV_KEYS = ['DTW_HOME', 'DTW_API', 'DTW_PLUGIN_DIR', 'DTW_UPDATE_NO_INSTALL', 'DTW_LIVE', 'DTW_TEST_RELEASE_KEY'];
 function withEnv(vals, fn) {
   return async () => {
     const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -107,6 +108,10 @@ test('update: downloads from the saved link, replaces the plugin folder, and ref
   const zip = path.join(work, 'p.zip');
   execFileSync('zip', ['-qr', zip, '.'], { cwd: src });
   const bytes = fs.readFileSync(zip);
+  // The test's own release key signs the zip; the site serves the signature next to it.
+  const pair = crypto.generateKeyPairSync('ed25519');
+  const goodSig = `test.${crypto.sign(null, bytes, pair.privateKey).toString('base64url')}`;
+  let sig = `test.${'A'.repeat(86)}`;
   let on = true;
   const s = await server((req, res) => {
     if (req.url === '/api/plugin') {
@@ -118,6 +123,7 @@ test('update: downloads from the saved link, replaces the plugin folder, and ref
       return res.end('no');
     }
     if (req.url === '/get/CODE_abcdefghijklmnopqrstuv/didthework.zip') return res.end(bytes);
+    if (req.url === '/get/CODE_abcdefghijklmnopqrstuv/didthework.zip.sig') return res.end(sig);
     res.statusCode = 404;
     res.end('no');
   });
@@ -135,6 +141,18 @@ test('update: downloads from the saved link, replaces the plugin folder, and ref
     fs.writeFileSync(path.join(process.env.DTW_HOME, 'download-link'), `${base.replace('127.0.0.1', 'localhost')}/get/CODE_abcdefghijklmnopqrstuv\n`);
     process.env.DTW_API = base.replace('127.0.0.1', 'localhost');
     said.length = 0;
+    // a download the release key did not sign is never unpacked
+    process.env.DTW_TEST_RELEASE_KEY = `test:${pair.publicKey.export({ format: 'jwk' }).x}`;
+    r = await O.update({ say });
+    assert.deepEqual(r, { updated: false });
+    assert.match(said.join('\n'), /not signed by didthework/);
+    assert.ok(fs.existsSync(path.join(process.env.DTW_PLUGIN_DIR, 'old-file.txt')), 'the install is untouched');
+    delete process.env.DTW_TEST_RELEASE_KEY;
+    sig = goodSig;
+    r = await O.update({ say });
+    assert.deepEqual(r, { updated: false }, 'the test key counts only when named, so the built-in keys refuse it');
+    process.env.DTW_TEST_RELEASE_KEY = `test:${pair.publicKey.export({ format: 'jwk' }).x}`;
+    said.length = 0;
     r = await O.update({ say });
     assert.deepEqual(r, { updated: true, version: '99.0.0' });
     assert.ok(fs.existsSync(path.join(process.env.DTW_PLUGIN_DIR, 'new-file.txt')));
@@ -150,4 +168,19 @@ test('update: downloads from the saved link, replaces the plugin folder, and ref
   } finally {
     s.close();
   }
+}));
+
+test('update: a download link on another host is not used, and DTW_API only reaches this computer', withEnv({ DTW_HOME: tmpdir(), DTW_UPDATE_NO_INSTALL: '1' }, async () => {
+  fs.mkdirSync(process.env.DTW_HOME, { recursive: true });
+  fs.writeFileSync(path.join(process.env.DTW_HOME, 'download-link'), 'https://evil.example/get/CODE_abcdefghijklmnopqrstuv\n');
+  process.env.DTW_API = 'http://127.0.0.1:9';
+  const r = await O.update({ say: () => {}, force: true });
+  assert.equal(r.marketplace, true, 'treated as no link at all');
+  const { apiBase } = await import('../scripts/lib/api.mjs');
+  for (const bad of ['https://evil.example', 'http://didthework.com', 'https://didthework.com.evil.example', 'http://localhost.evil.example:80', 'file:///tmp/x', 'nonsense']) {
+    process.env.DTW_API = bad;
+    assert.equal(apiBase(), 'https://didthework.com', bad);
+  }
+  process.env.DTW_API = 'http://localhost:8787/';
+  assert.equal(apiBase(), 'http://localhost:8787');
 }));

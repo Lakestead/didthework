@@ -13,9 +13,9 @@ import { fileURLToPath } from 'node:url';
 import { runDirectly } from './lib/main.mjs';
 import { sessionNote } from './lib/onboard.mjs';
 import {
-  liveEnabled, readConfigQuiet, getSalt, contentHash, promptCanon, responseCanon, toolCanon, isConnectorTool, appendRecord, readSent, readHead, spawnSender, noteGap, SESSION_ID_RE, MAX_FILE_BYTES,
+  liveEnabled, readConfigQuiet, recordingKey, contentHash, promptCanon, responseCanon, toolCanon, isConnectorTool, appendRecord, readSent, readHead, spawnSender, noteGap, SESSION_ID_RE, MAX_FILE_BYTES,
 } from './lib/live.mjs';
-import { patchFileRefs, saveVersion } from './lib/codex.mjs';
+import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/codex.mjs';
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SENDER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'live-send.mjs');
@@ -105,7 +105,8 @@ export function eventsFor(input, salt) {
       .filter((f) => REF_RE.test(f.ref))
       .map((f) => {
         const data = readForHash(f.abs);
-        if (Buffer.isBuffer(data)) saveVersion(String(input.session_id || ''), f.ref, data);
+        // Only a file inside the session's working folder is copied (December 7, 2026).
+        if (Buffer.isBuffer(data) && insideFolder(input.cwd, f.abs)) saveVersion(String(input.session_id || ''), f.ref, data);
         return fileEvent(f.abs, f.ref, salt, data);
       });
   }
@@ -124,9 +125,20 @@ export async function handle(raw) {
   }
   const sid = input?.session_id;
   if (typeof sid !== 'string' || !SESSION_ID_RE.test(sid)) return 'no-session';
+  // Old copies of files Codex edited are deleted at session start (December 7, 2026). It reads one
+  // folder listing, and nothing it does can fail the hook.
+  if (input.hook_event_name === 'SessionStart') {
+    try {
+      pruneVersions();
+    } catch {
+      // never fail the session
+    }
+  }
   let evs;
   try {
-    evs = eventsFor(input, getSalt());
+    // The session's own key (December 7, 2026): a session that starts now does not share hashes
+    // with any other session, and one already under way keeps the key its log began with.
+    evs = eventsFor(input, recordingKey(sid));
   } catch {
     noteGap(sid, `could not hash a ${input.hook_event_name} event`);
     return 'gap';

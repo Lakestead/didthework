@@ -5,7 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { docSetup, tmpdir } from './helpers.mjs';
+import { docSetup, tmpdir, signedMark, MARK_ENV } from './helpers.mjs';
 import { hashArtifact } from '../scripts/lib/score.mjs';
 
 const raw0 = (p) => JSON.stringify(p);
@@ -22,6 +22,7 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
   const home = tmpdir();
   const seen = [];
   let signedNow = false; // the person signs in the browser after the sign link opens
+  let stamped = null; // what the stamp sent, which the mark is signed about
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -36,20 +37,24 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
         res.statusCode = 201;
         return res.end(JSON.stringify({ handle: 'tester', token: 'tok_abc' }));
       }
-      const url = `http://127.0.0.1:${server.address().port}/v#abc.sig`;
+      // The fake site signs real marks with the test key, about the hash and kind the stamp sent.
+      // The links are the site's own, as in a real answer: since December 7, 2026 the document hash
+      // leaves out a score line only when it ends with a didthework.com link.
+      const origin = 'https://didthework.com';
       if (req.url === '/api/sign/result/x7Kq2m' && signedNow) {
-        return res.end(JSON.stringify({ id: 'x7Kq2m', status: 'final', claims: ['Water twice a week'], quick_approval: false, signed_at: '2026-11-28T10:00:00Z', signature: { signed_payload: '{}' }, proof: url, line: `didthework · Test Person · Thinking 4 · Writing 1 · Final · ${url}`, trailer: '', marks: { text: `Signed: Test Person · didthework: Thinking 4/5, Writing 1/5 · Final\n${url}`, markdown: `*Test Person* · [didthework](${url}): Thinking 4/5, Writing 1/5 · Final`, html: '<span>mark</span>', slack: `_Test Person_ · <${url}|didthework>: Thinking 4/5, Writing 1/5 · Final` } }));
+        return res.end(JSON.stringify({ id: 'x7Kq2m', status: 'final', claims: ['Water twice a week'], quick_approval: false, signed_at: '2026-11-28T10:00:00Z', signature: { signed_payload: '{}' }, ...signedMark({ origin, id: 'x7Kq2m', kind: stamped.kind, h: stamped.artifact_hash, name: 'Test Person', status: 'final' }) }));
       }
       if (req.url === '/api/stamps') {
+        stamped = JSON.parse(body);
         res.statusCode = 201;
-        return res.end(JSON.stringify({ id: 'x7Kq2m', created_at: '2026-11-28T09:00:00Z', scores: {}, name: '@tester', trust: { level: 'self', reason: '' }, ticket: 'TICKETbody.TICKETmac', proof: url, line: `didthework · @tester · Thinking 4 · Writing 1 · Understanding 2 · Not signed · ${url}`, trailer: '', marks: { text: `didthework: Thinking 4/5\n${url}` }, badge_svg: '<svg/>' }));
+        return res.end(JSON.stringify({ id: 'x7Kq2m', created_at: '2026-11-28T09:00:00Z', scores: {}, name: '@tester', trust: { level: 'self', reason: '' }, ticket: 'TICKETbody.TICKETmac', ...signedMark({ origin, id: 'x7Kq2m', kind: stamped.kind, h: stamped.artifact_hash, name: '@tester', understanding: 2 }) }));
       }
       res.statusCode = 404;
       res.end('{}');
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const env = { DTW_HOME: home, DTW_CLAUDE_PROJECTS: projects, DTW_API: `http://127.0.0.1:${server.address().port}` };
+  const env = { DTW_HOME: home, DTW_CLAUDE_PROJECTS: projects, DTW_API: `http://127.0.0.1:${server.address().port}`, ...MARK_ENV };
   try {
     const bad = await run(['register', 'API'], env);
     assert.notEqual(bad.code, 0);
@@ -107,7 +112,7 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     const stamp = seen.find((s) => s.url === '/api/stamps');
     assert.equal(stamp.auth, 'Bearer tok_abc');
     const p = stamp.body;
-    assert.deepEqual(Object.keys(p).sort(), ['artifact_hash', 'artifact_hash_loose', 'artifact_ref', 'counts', 'items', 'kind', 'live', 'measures', 'scorer', 'understanding'], 'no label, kind of work, replaced stamp or name before one is set');
+    assert.deepEqual(Object.keys(p).sort(), ['artifact_hash', 'artifact_hash_loose', 'counts', 'items', 'kind', 'live', 'measures', 'scorer', 'understanding'], 'no label, kind of work, replaced stamp, commit id or name before one is set');
     assert.match(p.artifact_hash_loose, /^[0-9a-f]{64}$/, 'docs send the loose hash');
     assert.deepEqual(p.understanding, { claims: 2, levels: [2, 0] }, 'levels only: no claim text, no quotes');
     assert.deepEqual(p.live, { claimed: 'self', reason: 'No live recording on this machine.', sessions: [] });
@@ -118,20 +123,28 @@ test('register, prepare, finalize --dry-run, finalize: payload only, score line 
     assert.ok(!raw.includes('Write a plan for the garden'), 'no conversation text in the payload');
     assert.ok(!raw.includes('raised beds'), 'no artifact text in the payload');
     assert.equal(p.items.length, 2);
-    assert.deepEqual(p.counts, { sessions: 1, rounds: 1, key_rounds: 0, span_days: 1, words: 24 });
+    // Since December 7, 2026 the session and round counts, the scorer's model and its prompt hash
+    // stay in the local record; the site gets the word count and the scorer version.
+    assert.deepEqual(p.counts, { words: 24 });
+    assert.deepEqual(Object.keys(p.scorer), ['version']);
+    assert.match(p.scorer.version, /^[0-9.]+$/);
     assert.deepEqual(p.measures.research, { person: 0, ai: 1 });
     assert.equal(p.artifact_hash, hashArtifact(before));
-    assert.equal(p.scorer.model, 'claude-test-1');
-    assert.match(p.scorer.prompt_hash, /^[0-9a-f]{64}$/);
     const after = fs.readFileSync(doc, 'utf8');
-    assert.match(after.trimEnd().split('\n').pop(), /^didthework · @tester · Thinking \d · Writing \d · Understanding 2 · Not signed · http:\/\/127\.0\.0\.1:\d+\/v#abc\.sig$/);
+    assert.match(after.trimEnd().split('\n').pop(), /^didthework · @tester · Thinking \d · Writing \d · Understanding 2 · Not signed · https:\/\/didthework\.com\/v#[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$/);
     assert.match(fin.stdout, /dtw sign x7Kq2m/);
     assert.equal(hashArtifact(after), hashArtifact(before), 'score line does not change the hash');
     assert.equal(fs.readdirSync(path.join(home, 'records')).length, 1);
     const rec = JSON.parse(fs.readFileSync(path.join(home, 'records', fs.readdirSync(path.join(home, 'records'))[0]), 'utf8'));
     assert.deepEqual(rec.key_claims, ['Plant tomatoes in early May', 'Water twice a week']);
+    assert.deepEqual(rec.payload.counts, { sessions: 1, rounds: 1, key_rounds: 0, span_days: 1, words: 24 }, 'the local record keeps the counts');
+    assert.equal(rec.payload.scorer.model, 'claude-test-1');
+    assert.match(rec.payload.scorer.prompt_hash, /^[0-9a-f]{64}$/);
+    assert.equal(rec.payload.artifact_ref, '');
     assert.equal(rec.ticket, 'TICKETbody.TICKETmac', 'the sealed ticket is kept here');
-    assert.match(rec.mark.proof, /\/v#abc\.sig$/);
+    assert.match(rec.mark.proof, /\/v#[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}$/);
+    assert.equal(rec.mark.statement.h, p.artifact_hash, 'the saved statement is the one read from the signed link');
+    assert.equal(rec.name, '@tester');
     assert.equal(rec.status, null);
     assert.equal(fs.statSync(path.join(home, 'records', fs.readdirSync(path.join(home, 'records'))[0])).mode & 0o777, 0o600);
 

@@ -491,6 +491,52 @@ export function saveVersion(sessionId, ref, data) {
   }
 }
 
+// The copies are deleted 90 days after a session's last edit (December 7, 2026, Karl Wirth): they
+// hold the full text of every file Codex edited, and a stamp of that work is made within days.
+// A session's folder goes as a whole once its newest file is that old. Called when dtw prunes old
+// run folders and at session start, so it never throws and looks at each folder only once.
+export const VERSIONS_KEEP_DAYS = 90;
+
+export function pruneVersions(now = Date.now()) {
+  let removed = 0;
+  try {
+    const root = versionsDir();
+    const cutoff = now - VERSIONS_KEEP_DAYS * 86400_000;
+    for (const name of fs.readdirSync(root)) {
+      try {
+        const dir = path.join(root, name);
+        // A folder changed since the cutoff got a file since then, so it stays without a look inside.
+        if (!SAFE.test(name) || fs.lstatSync(dir).mtimeMs >= cutoff) continue;
+        const files = fs.readdirSync(dir);
+        if (files.some((f) => fs.lstatSync(path.join(dir, f)).mtimeMs >= cutoff)) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        removed++;
+      } catch {
+        // not a folder, or gone already
+      }
+    }
+  } catch {
+    // no copies yet
+  }
+  return removed;
+}
+
+// True when a file lies inside the session's working folder. The hook copies only those
+// (December 7, 2026): a patch that names a file elsewhere on the disk is still recorded as a hash,
+// but its bytes are not copied into the didthework folder.
+export function insideFolder(folder, abs) {
+  if (typeof folder !== 'string' || !path.isAbsolute(folder) || typeof abs !== 'string') return false;
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const rel = path.relative(real(folder), real(abs));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 export function readVersion(sessionId, ref) {
   if (!SAFE.test(String(sessionId)) || !SAFE.test(String(ref))) return null;
   try {

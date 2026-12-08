@@ -10,8 +10,21 @@ export function dtwHome() {
   return process.env.DTW_HOME || path.join(os.homedir(), '.didthework');
 }
 
+// The site the plugin talks to. DTW_API can point it at a server on this computer (tests and
+// wrangler dev) and nowhere else (December 7, 2026): any other value is ignored, so a setting
+// planted in a project can never send the account token to another host or over plain http.
+const SITE = 'https://didthework.com';
 export function apiBase() {
-  return (process.env.DTW_API || 'https://didthework.com').replace(/\/+$/, '');
+  const raw = process.env.DTW_API;
+  if (!raw) return SITE;
+  try {
+    const u = new URL(raw);
+    const local = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && local) return u.origin;
+  } catch {
+    // not a URL
+  }
+  return SITE;
 }
 
 export function configPath() {
@@ -51,10 +64,27 @@ function keychainGet(account) {
   }
 }
 
+// One argument of a command line that `security -i` reads from its input: in double quotes, with
+// a backslash before each double quote and backslash. A value with a line break or another control
+// character cannot be written on one line, so it is refused.
+export function securityQuote(value) {
+  const v = String(value);
+  if (/[\u0000-\u001f\u007f]/.test(v)) throw new Error('the value holds a control character');
+  return `"${v.replace(/(["\\])/g, '\\$1')}"`;
+}
+
+// The line that saves one secret, for `security -i`. -U updates an existing item.
+export function keychainAddCommand(service, account, value) {
+  return `add-generic-password -U -s ${securityQuote(service)} -a ${securityQuote(account)} -l ${securityQuote(`didthework ${account}`)} -w ${securityQuote(value)}\n`;
+}
+
 function keychainSet(account, value) {
-  // -w on the command line is visible for a moment to other processes of the same user, which can
-  // read config.json anyway; -U updates an existing item.
-  security(['add-generic-password', '-U', '-s', SERVICE, '-a', account, '-l', `didthework ${account}`, '-w', value]);
+  // The secret goes to `security -i` on its input, not as a command-line argument (December 7,
+  // 2026), so another process that lists running commands never sees it. `security -i` does not
+  // always report a failed command, so the item is read back, and a secret the Keychain did not
+  // keep stops the write the way a failed command did before.
+  execFileSync('/usr/bin/security', ['-i'], { input: keychainAddCommand(SERVICE, account, value), encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+  if (keychainGet(account) !== value) throw new Error('the Keychain did not keep the secret');
 }
 
 function keychainDelete(account) {

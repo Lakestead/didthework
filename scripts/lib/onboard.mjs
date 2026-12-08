@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { dtwHome, apiBase, readConfig, request } from './api.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -149,6 +150,35 @@ Docs: https://didthework.com/docs/`;
 const linkPath = () => path.join(dtwHome(), 'download-link');
 export const pluginDir = () => process.env.DTW_PLUGIN_DIR || path.join(os.homedir(), '.didthework-plugin', 'didthework');
 
+// Public halves of the release keys (site/scripts/release-key.mjs): raw Ed25519 keys, base64url, by
+// id. A downloaded update is installed only when one of them signed it (December 7, 2026), so
+// neither a changed download link nor a broken-into server can put other code in the plugin folder.
+export const RELEASE_KEYS = {
+  '2026-12': 'ccEbEArz82FW4y1fc5VEdKB9dWzLvImV5rAMIrzTbVw',
+};
+
+const isLocalLink = (link) => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(link);
+
+// The keys a link's download is checked against. A server on this computer (tests) may name its
+// own key in DTW_TEST_RELEASE_KEY as "<id>:<key>".
+function releaseKeysFor(link) {
+  const t = process.env.DTW_TEST_RELEASE_KEY;
+  if (t && isLocalLink(link) && t.includes(':')) return { [t.slice(0, t.indexOf(':'))]: t.slice(t.indexOf(':') + 1) };
+  return RELEASE_KEYS;
+}
+
+// signature: "<key id>.<base64url Ed25519 signature of the zip's bytes>".
+export function zipSignedBy(bytes, signature, keys = RELEASE_KEYS) {
+  const m = /^([A-Za-z0-9_-]{1,32})\.([A-Za-z0-9_-]{86})\s*$/.exec(String(signature || ''));
+  if (!m || !Object.hasOwn(keys, m[1])) return false;
+  try {
+    const pub = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: keys[m[1]] }, format: 'jwk' });
+    return crypto.verify(null, bytes, pub, Buffer.from(m[2], 'base64url'));
+  } catch {
+    return false;
+  }
+}
+
 async function latestFromSite() {
   try {
     const r = await request('GET', '/api/plugin');
@@ -195,7 +225,8 @@ export async function update({ force = false, say = (t) => process.stdout.write(
   }
   // Installed from GitHub (Lakestead/didthework) or another marketplace: Claude Code and Codex
   // fetch the new version themselves.
-  if (!link || !/^https:\/\/[^\s]+\/get\/[A-Za-z0-9_-]{20,64}$/.test(link) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/get\/[A-Za-z0-9_-]{20,64}$/.test(link)) {
+  // A download link counts only on didthework.com (or a server on this computer, for tests).
+  if (!link || !/^https:\/\/didthework\.com\/get\/[A-Za-z0-9_-]{20,64}$/.test(link) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/get\/[A-Za-z0-9_-]{20,64}$/.test(link)) {
     if (process.env.DTW_UPDATE_NO_INSTALL === '1') return { updated: false, marketplace: true };
     let any = false;
     if (onPath('claude')) {
@@ -221,8 +252,14 @@ export async function update({ force = false, say = (t) => process.stdout.write(
       say(res.status === 404 ? 'Your download link no longer works. Ask for a new one.' : `The download failed (${res.status}). Try again later.`);
       return { updated: false };
     }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const sig = await fetch(`${link}/didthework.zip.sig`);
+    if (!sig.ok || !zipSignedBy(bytes, await sig.text(), releaseKeysFor(link))) {
+      say('The download is not signed by didthework, so it was not installed and nothing changed. Try again later, and if it keeps happening write to us.');
+      return { updated: false };
+    }
     const zip = path.join(tmp, 'didthework.zip');
-    fs.writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
+    fs.writeFileSync(zip, bytes);
     const fresh = path.join(tmp, 'didthework');
     execFileSync('unzip', ['-q', zip, '-d', fresh], { stdio: 'ignore' });
     const got = JSON.parse(fs.readFileSync(path.join(fresh, '.claude-plugin', 'plugin.json'), 'utf8')).version;

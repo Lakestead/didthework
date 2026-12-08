@@ -66,6 +66,30 @@ export function computeScores(items, measures) {
   };
 }
 
+// What the site is sent for one measure (December 7, 2026, Karl Wirth). The site needs only the
+// person's share and the AI's share, and the exact character counts say how long the work is, so
+// a measure whose total is above 1,000 is sent scaled to a total of exactly 1,000: the person's
+// part rounded to the nearest whole number (half up, in integer math), the AI's part the rest,
+// and a side that was not zero never becomes zero. A total of 1,000 or less is sent as it is.
+// The plugin computes its own scores from these same numbers (computeRun), so they are always
+// the scores the site computes.
+export const MEASURE_SCALE = 1000;
+export function scaleMeasure(m) {
+  const n = (v) => (Number.isInteger(v) && v > 0 ? v : 0);
+  const person = n(m?.person);
+  const ai = n(m?.ai);
+  const total = person + ai;
+  if (total <= MEASURE_SCALE) return { person, ai };
+  let p = Math.floor((2 * person * MEASURE_SCALE + total) / (2 * total));
+  if (person > 0 && p === 0) p = 1;
+  if (ai > 0 && p === MEASURE_SCALE) p = MEASURE_SCALE - 1;
+  return { person: p, ai: MEASURE_SCALE - p };
+}
+
+export function scaleMeasures(measures) {
+  return Object.fromEntries(DOING.map((c) => [c, scaleMeasure((measures || {})[c])]));
+}
+
 // Understanding from the evidence level (0 to 3) of each key claim: share of the possible points,
 // banded 90/70/50/30 -> 5/4/3/2, any evidence at all -> 1. Null (shown "n/a", read as "not shown
 // in the record") when there are no key claims or no evidence: silence is never scored as low.
@@ -124,20 +148,40 @@ export function statusWord(status) {
 }
 
 // ---- Normalization for artifact_hash (docs) ----
-// UTF-8, CRLF -> LF, strip trailing whitespace on each line, remove any line that starts with
-// "didthework · " or "<!-- didthework", trim leading and trailing blank lines, then SHA-256 hex.
-// Since November 27, 2026 also the placed mark ("Karl Wirth · didthework: Thinking 2/5, ...", its
-// Markdown and Slack forms) and a line holding only a didthework.com /v# or /s/ link; same rule as
-// site/src/normalize.js.
-const MARK_LINE = /^(?:Signed: )?(?:.{1,90}? \u00b7 )?(?:didthework|\[didthework\]\([^)\s]*\)|<[^|>\s]*\|didthework>): Thinking (?:[0-5]|n\/a)\b/;
-const LINK_LINE = /^\s*<?https:\/\/didthework\.com\/(?:v#|s\/)\S*\s*$/;
+// UTF-8, CRLF -> LF, strip trailing whitespace on each line, remove stamp lines, trim leading and
+// trailing blank lines, then SHA-256 hex.
+// Stamp lines (December 7, 2026, Karl Wirth). Until now any line that started with "didthework · "
+// or "<!-- didthework" was dropped, so text hidden after those words was never hashed and a reader
+// still saw "the same document". Now a line is dropped only when the whole line is one the plugin
+// itself writes, is at most 2,000 characters, and has nothing after it but spaces:
+//   1. the score line, in every form it has had: an optional name, Thinking, Writing or Building,
+//      an optional Understanding, an optional status, the round counts of older lines, and at the
+//      end a didthework.com link (/v#<statement>.<signature> or the older /s/<id>);
+//   2. that score line inside an HTML comment, or the bare comment "<!-- didthework -->" with at
+//      most a version and an id;
+//   3. the placed mark as text, Markdown or Slack ("Karl Wirth · didthework: Thinking 2/5, ...");
+//   4. a line holding only a didthework.com /v# or /s/ link.
+// A line that only starts like one of these is kept and hashed. The patterns are built exactly as
+// in site/src/normalize.js (normalizeArtifact), and a test compares the two on the same lines.
+const N = '(?:[0-5]|n/a)';
+const N5 = '(?:[0-5]/5|n/a)';
+const NAME = '[^\\u00b7<>\\u0000-\\u001f\\u007f]';
+const LINK = 'https://didthework\\.com/(?:v#[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{86}|s/[0-9A-Za-z]{6,12})';
+const SCORE = 'didthework(?: \\u00b7 ' + NAME + '{1,60})? \\u00b7 Thinking ' + N + ' \\u00b7 (?:Writing|Building) ' + N + '(?: \\u00b7 Understanding ' + N + ')?(?: \\u00b7 (?:Not signed|Sketch|Draft|Final))?(?: \\u00b7 \\d{1,7} rounds?, \\d{1,7} key)? \\u00b7 ' + LINK;
+export const STAMP_LINES = [
+  new RegExp('^' + SCORE + '\\s*$'),
+  new RegExp('^<' + '!-- (?:' + SCORE + '|didthework(?: v\\d{1,3})?(?: (?:id=)?[0-9A-Za-z]{1,12})?) --' + '>\\s*$'),
+  new RegExp('^(?:Signed: )?(?:' + NAME + '{1,62} \\u00b7 )?(?:didthework|\\[didthework\\]\\(' + LINK + '\\)|<' + LINK + '\\|didthework>): Thinking ' + N5 + ', (?:Writing|Building) ' + N5 + '(?:, Understanding ' + N5 + ')?(?: \\u00b7 (?:Sketch|Draft|Final))?\\s*$'),
+  new RegExp('^\\s*(?:' + LINK + '|<' + LINK + '>)\\s*$'),
+];
+export const STAMP_LINE_MAX = 2000;
 export function isScoreLine(line) {
-  return line.startsWith('didthework · ') || line.startsWith('<!-- didthework') || MARK_LINE.test(line) || LINK_LINE.test(line);
+  return line.length <= STAMP_LINE_MAX && STAMP_LINES.some((re) => re.test(line));
 }
 
 export function normalizeArtifact(text) {
-  // The score-line test runs on the raw line, before trailing whitespace is stripped (so a raw
-  // "didthework · " line is still removed); same order as site/src/normalize.js.
+  // The score-line test runs on the raw line, before trailing whitespace is stripped; same order
+  // as site/src/normalize.js.
   const lines = String(text)
     .replace(/\r\n/g, '\n')
     .split('\n')
@@ -179,7 +223,9 @@ export function hashArtifact(text) {
 
 // Append or replace the score line at the end of a document. Idempotent: running it twice with
 // the same line gives the same text. Existing score lines anywhere are removed (the hash ignores
-// them anyway), trailing blank lines are collapsed, the file's line ending style is kept.
+// them anyway), trailing blank lines are collapsed, the file's line ending style is kept. Since
+// December 7, 2026 only a complete score line is removed (isScoreLine), so a line of the person's
+// own that merely starts with "didthework · " stays in the document.
 export function applyScoreLine(text, line) {
   const crlf = /\r\n/.test(text);
   const lines = String(text).replace(/\r\n/g, '\n').split('\n');

@@ -6,6 +6,8 @@
 //   <session>.jsonl      one record per line: {seq, type, t, sha256, prev_hash, ref, path, h}
 //   <session>.head       {"seq": n, "h": "..."} of the last record
 //   <session>.sent       last seq the site accepted
+//   <session>.wire       the random-looking id this session's chain is sent to the site under
+//   <session>.key2       marks a session whose content hashes use its own key (sessionKey below)
 //   <session>.gaps       one line per event a hook could not record
 //   <session>.lock/      short-lived lock while appending
 //   .sender.lock/        held by the background sender
@@ -17,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { classifyUserText, canonText } from './text.mjs';
-import { readConfig } from './api.mjs';
+import { readConfig, apiBase } from './api.mjs';
 import { noteLatest } from './onboard.mjs';
 
 export const ZERO_HASH = '0'.repeat(64);
@@ -63,8 +65,45 @@ export function getSalt({ create = true } = {}) {
   }
 }
 
+// The key for one session's content hashes (December 7, 2026, Karl Wirth). Every hash used to be
+// keyed by the one salt of this computer, so the same short prompt or the same file gave the same
+// hash in every session, and the site could tell that two sessions held the same thing. A session
+// whose log starts under this version is keyed by HMAC-SHA256(salt, "session:" + session id)
+// instead. A small file beside the log, <session>.key2, says so. A log that an earlier version
+// started has no such file and keeps the computer's salt, so the hashes already in it still match.
+const hasKeyMark = (sid) => {
+  try {
+    return fs.statSync(p(sid, '.key2')).isFile();
+  } catch {
+    return false;
+  }
+};
+const deriveKey = (salt, sid) => crypto.createHmac('sha256', Buffer.from(salt, 'hex')).update(`session:${sid}`).digest('hex');
+
+// For readers (the live check, the version check): the key this session's hashes were made with.
+export function sessionKey(sid, salt = getSalt({ create: false })) {
+  if (!salt) return null;
+  return hasKeyMark(sid) ? deriveKey(salt, sid) : salt;
+}
+
+// For the hook, before it hashes an event: the same key, and for a session with no log yet the
+// mark is written first, so the log and its mark begin together. If the mark cannot be written
+// the session stays on the computer's salt, which every reader then also picks.
+export function recordingKey(sid, salt = getSalt()) {
+  if (hasKeyMark(sid)) return deriveKey(salt, sid);
+  if (fs.existsSync(p(sid, '.jsonl'))) return salt;
+  try {
+    fs.mkdirSync(liveDir(), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(p(sid, '.key2'), '2\n', { mode: 0o600, flag: 'wx' });
+  } catch {
+    // another hook of the same session wrote it first, or the folder cannot be written
+  }
+  return hasKeyMark(sid) ? deriveKey(salt, sid) : salt;
+}
+
 // Salted content hash (HMAC-SHA256 hex). The site never sees the salt, so it cannot test guesses
-// such as "ok" against a hash; the plugin, which has the salt, compares at finalize.
+// such as "ok" against a hash; the plugin, which has the salt, compares at finalize. `salt` is
+// the session's key (sessionKey or recordingKey above), 64 hex characters.
 export function contentHash(salt, data) {
   return crypto.createHmac('sha256', Buffer.from(salt, 'hex')).update(typeof data === 'string' ? Buffer.from(data, 'utf8') : data).digest('hex');
 }
@@ -175,13 +214,34 @@ export function readSent(sid) {
 }
 
 export function writeSent(sid, n) {
-  fs.writeFileSync(p(sid, '.sent'), String(n) + '\n');
+  // Private like the rest of the live folder, even when it was made with a looser mode (December 7, 2026).
+  fs.writeFileSync(p(sid, '.sent'), String(n) + '\n', { mode: 0o600 });
+}
+
+// The id a session's chain goes to the site under (December 7, 2026): a keyed hash of the session
+// id with this computer's salt, so the site never sees the app's own session id, and its rows do
+// not name the account. A session an older plugin already sent under its own id keeps that id.
+export function wireId(sid) {
+  try {
+    const w = fs.readFileSync(p(sid, '.wire'), 'utf8').trim();
+    if (SESSION_ID_RE.test(w)) return w;
+  } catch {
+    // none yet
+  }
+  if (readSent(sid) > 0) return sid;
+  const w = crypto.createHmac('sha256', Buffer.from(getSalt(), 'hex')).update(`chain:${sid}`).digest('base64url').slice(0, 32);
+  try {
+    fs.writeFileSync(p(sid, '.wire'), w + '\n', { mode: 0o600 });
+  } catch {
+    // it is the same value next time
+  }
+  return w;
 }
 
 export function noteGap(sid, reason) {
   try {
     fs.mkdirSync(liveDir(), { recursive: true, mode: 0o700 });
-    fs.appendFileSync(p(sid, '.gaps'), JSON.stringify({ t: new Date().toISOString(), reason }) + '\n');
+    fs.appendFileSync(p(sid, '.gaps'), JSON.stringify({ t: new Date().toISOString(), reason }) + '\n', { mode: 0o600 });
   } catch {
     // nothing more we can do
   }
@@ -196,7 +256,7 @@ export function appendRecord(sid, { type, sha256, ref = '', pathHash = '' }, now
     const r = { seq: head.seq + 1, type, t: now.toISOString(), sha256, prev_hash: head.h, ref: ref || '', path: pathHash || '' };
     r.h = recordHash(r);
     fs.appendFileSync(p(sid, '.jsonl'), JSON.stringify(r) + '\n', { mode: 0o600 });
-    fs.writeFileSync(p(sid, '.head'), JSON.stringify({ seq: r.seq, h: r.h }));
+    fs.writeFileSync(p(sid, '.head'), JSON.stringify({ seq: r.seq, h: r.h }), { mode: 0o600 });
     return r;
   });
   if (!res.locked) {
@@ -223,12 +283,14 @@ export function readGaps(sid) {
 }
 
 // Check a local chain: contiguous seq from 1, each prev_hash = previous h, each h recomputes.
+// `reason` says where, for the report on this computer; `fixed` is the sentence with no numbers
+// in it that may go to the site (December 7, 2026).
 export function checkChain(recs) {
   let prev = { seq: 0, h: ZERO_HASH };
   for (const r of recs) {
-    if (r.broken) return { ok: false, reason: 'a live record is unreadable' };
-    if (r.seq !== prev.seq + 1) return { ok: false, reason: `the live record skips from ${prev.seq} to ${r.seq}` };
-    if (r.prev_hash !== prev.h || recordHash(r) !== r.h) return { ok: false, reason: `the live record breaks at ${r.seq}` };
+    if (r.broken) return { ok: false, reason: 'a live record is unreadable', fixed: 'A live record is unreadable.' };
+    if (r.seq !== prev.seq + 1) return { ok: false, reason: `the live record skips from ${prev.seq} to ${r.seq}`, fixed: 'The live record skips a record.' };
+    if (r.prev_hash !== prev.h || recordHash(r) !== r.h) return { ok: false, reason: `the live record breaks at ${r.seq}`, fixed: 'The live record is broken.' };
     prev = r;
   }
   return { ok: true, head: prev };
@@ -256,10 +318,6 @@ export function liveStats() {
 }
 
 // ---------------- sending ----------------
-
-function apiBase() {
-  return (process.env.DTW_API || 'https://didthework.com').replace(/\/+$/, '');
-}
 
 // How long a record may wait before the site witnesses a head that covers it (December 2, 2026,
 // Karl Wirth: "build option 1 with a 5 minute window"). The site counts a record as late after 15
@@ -305,7 +363,7 @@ export async function flushLive({ timeoutMs = 5000, batch = 100 } = {}) {
   for (const sid of listSessions()) {
     const was = readSent(sid);
     const head = readHead(sid);
-    if (head.seq > was) pending.push({ session_id: sid, seq: head.seq, h: head.h, was });
+    if (head.seq > was) pending.push({ sid, session_id: wireId(sid), seq: head.seq, h: head.h, was });
   }
   for (let i = 0; i < pending.length; i += batch) {
     const part = pending.slice(i, i + batch);
@@ -321,7 +379,7 @@ export async function flushLive({ timeoutMs = 5000, batch = 100 } = {}) {
       for (const a of r.data.accepted) {
         const p = bySid.get(a.session_id);
         if (!p || a.seq !== p.seq) continue;
-        writeSent(p.session_id, p.seq);
+        writeSent(p.sid, p.seq);
         out.sent += p.seq - p.was;
       }
       // The site holds a later or different head for the session, so this chain can never be
@@ -329,9 +387,9 @@ export async function flushLive({ timeoutMs = 5000, batch = 100 } = {}) {
       for (const c of r.data.conflicts || []) {
         const p = bySid.get(c.session_id);
         if (!p) continue;
-        writeSent(p.session_id, p.seq);
-        noteGap(p.session_id, `the site holds a different live record (at ${c.have})`);
-        out.errors.push(`${p.session_id}: the site holds a different live record`);
+        writeSent(p.sid, p.seq);
+        noteGap(p.sid, `the site holds a different live record (at ${c.have})`);
+        out.errors.push(`${p.sid}: the site holds a different live record`);
       }
     } catch (e) {
       out.failed++;
