@@ -97,7 +97,13 @@ export function checkSession({ file, sessionId }, targetPaths, salt, toolIds = n
     const to = matched[k + 1];
     const live = log.filter((r) => r.type === 'response' && r.seq > from.seq && (!to || r.seq < to.seq)).map((r) => r.sha256);
     if (!live.length) continue;
-    const texts = main.slice(from.index + 1, to ? to.index : main.length).filter((r) => r.kind === 'ai_text');
+    // The turn ends at the next person message of any kind. A slash command ends it too, even
+    // though it needs no prompt record: a host that sends the command to the model (Grok Build
+    // runs "/didthework:dtw stamp" as a turn) would otherwise have that turn's text read as the
+    // end of the turn before it.
+    let end = to ? to.index : main.length;
+    for (let i = from.index + 1; i < end; i++) if (main[i].kind === 'person') end = i;
+    const texts = main.slice(from.index + 1, end).filter((r) => r.kind === 'ai_text');
     if (!texts.length) continue;
     const last = texts[texts.length - 1];
     const sameMsg = last.msgId ? texts.filter((t) => t.msgId === last.msgId).map((t) => t.text).join('\n\n') : last.text;

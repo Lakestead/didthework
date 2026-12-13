@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// didthework live recording hook for Claude Code and Codex (SessionStart, UserPromptSubmit, Stop,
-// PostToolUse on file-writing tools: Write, Edit, MultiEdit, NotebookEdit in Claude Code,
-// apply_patch in Codex, and on connector (MCP) tools in Claude Code). Records a salted hash of each event in a hash chain under
+// didthework live recording hook for Claude Code, Codex and Grok Build (SessionStart,
+// UserPromptSubmit, Stop, PostToolUse on file-writing tools: Write, Edit, MultiEdit, NotebookEdit
+// in Claude Code, apply_patch in Codex, write and search_replace in Grok Build, and on connector
+// (MCP) tools in Claude Code). Records a salted hash of each event in a hash chain under
 // $DTW_HOME/live/ and hands sending to a detached background process.
 //
 // Rules: print nothing (UserPromptSubmit stdout would reach the model), never block, always exit 0,
@@ -16,8 +17,9 @@ import {
   liveEnabled, readConfigQuiet, recordingKey, contentHash, promptCanon, responseCanon, toolCanon, isConnectorTool, appendRecord, readSent, readHead, spawnSender, noteGap, SESSION_ID_RE, MAX_FILE_BYTES,
 } from './lib/live.mjs';
 import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/codex.mjs';
+import { GROK_FILE_TOOLS } from './lib/grok.mjs';
 
-const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...GROK_FILE_TOOLS]);
 const SENDER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'live-send.mjs');
 
 // The last assistant text in a transcript, read from its tail. Fallback for Stop when the hook
@@ -57,6 +59,8 @@ export function eventFor(input, salt) {
   if (ev === 'SessionStart') return { type: 'session_start', sha256: contentHash(salt, String(input.source || '')) };
   if (ev === 'UserPromptSubmit') return { type: 'prompt', sha256: contentHash(salt, promptCanon(input.prompt)) };
   if (ev === 'Stop') {
+    // Grok Build fires Stop again when it shuts down, with no reply: nothing new to record
+    if (typeof input.last_assistant_message !== 'string' && input.reason === 'shutdown') return null;
     const text = typeof input.last_assistant_message === 'string' ? input.last_assistant_message : lastAssistantText(input.transcript_path);
     return { type: 'response', sha256: contentHash(salt, responseCanon(text)) };
   }
@@ -111,6 +115,15 @@ export function eventsFor(input, salt) {
       });
   }
   const one = eventFor(input, salt);
+  // Grok Build keeps no pre-edit content either: keep the file as it is after the edit, on this
+  // machine only, so the reader can undo the edit and see hand edits made before it.
+  if (one && one.ref && input.hook_event_name === 'PostToolUse' && GROK_FILE_TOOLS.has(input.tool_name)) {
+    const f = input.tool_input?.file_path;
+    const abs = typeof f === 'string' ? path.resolve(input.cwd || '/', f) : null;
+    const data = abs ? readForHash(abs) : null;
+    // As for Codex, only a file inside the session's working folder is copied.
+    if (Buffer.isBuffer(data) && insideFolder(input.cwd, abs)) saveVersion(String(input.session_id || ''), one.ref, data);
+  }
   return one ? [one] : [];
 }
 

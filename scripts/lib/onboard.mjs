@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { dtwHome, apiBase, readConfig, request } from './api.mjs';
+import { manifestVersion } from './files.mjs';
 
 const SCRIPTS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const PLUGIN_ROOT = path.resolve(SCRIPTS, '..');
@@ -19,7 +20,7 @@ export const CLI = `node "${path.join(SCRIPTS, 'dtw.mjs')}"`;
 
 export function installedVersion() {
   try {
-    return JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, '.claude-plugin', 'plugin.json'), 'utf8')).version || '0.0.0';
+    return manifestVersion(PLUGIN_ROOT) || '0.0.0';
   } catch {
     return '0.0.0';
   }
@@ -76,7 +77,8 @@ export function noteDeletion(when) {
 
 const registered = (cfg) => !!(cfg && (cfg.token || cfg.secrets_in_keychain));
 
-// The note for the agent at session start, or null. `codex` picks the command form to show.
+// The note for the agent at session start, or null. `codex` picks the command form to show;
+// Antigravity uses Claude Code's form (/didthework:dtw).
 export function sessionNote(cfg, { codex = false } = {}) {
   const s = readState();
   const cmd = codex ? '$dtw' : '/didthework:dtw';
@@ -224,6 +226,41 @@ function run(cmd, args) {
   }
 }
 
+// Antigravity copies a plugin when it installs it and keeps no source to update from, so an update
+// installs the new version again from a folder that holds it. Only when `agy` is on the PATH and
+// didthework is installed there.
+function agyHasDidthework() {
+  if (!onPath('agy')) return false;
+  try {
+    const list = JSON.parse(execFileSync('agy', ['plugin', 'list', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+    return Array.isArray(list) && list.some((p) => p?.name === 'didthework');
+  } catch {
+    return false;
+  }
+}
+
+// The folder Claude Code's didthework marketplace was cloned or read from, if it holds the plugin.
+export function claudeMarketplaceDir(home = os.homedir()) {
+  try {
+    const known = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'plugins', 'known_marketplaces.json'), 'utf8'));
+    const dir = known?.didthework?.installLocation;
+    return typeof dir === 'string' && fs.existsSync(path.join(dir, '.antigravity-plugin', 'plugin.json')) ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateAgy(dir, say) {
+  if (!agyHasDidthework()) return false;
+  if (!dir) {
+    say('Antigravity: not updated. Reinstall with: agy plugin install <folder that holds the new didthework version>');
+    return true;
+  }
+  const r = run('agy', ['plugin', 'install', dir]);
+  say(`Antigravity: ${r.ok ? `reinstalled from ${dir}` : `not updated (${r.text})`}`);
+  return true;
+}
+
 export async function update({ force = false, say = (t) => process.stdout.write(`${t}\n`) } = {}) {
   const installed = installedVersion();
   let link = null;
@@ -255,8 +292,9 @@ export async function update({ force = false, say = (t) => process.stdout.write(
       const c = run('codex', ['plugin', 'add', 'didthework@didthework']);
       say(`Codex: ${c.ok ? c.text : `not updated (${c.text})`}`);
     }
-    if (!any) say('Neither claude nor codex is on the PATH here. Update with: claude plugin marketplace update didthework && claude plugin update didthework@didthework');
-    else say('Run /reload-plugins in Claude Code, or start a new session in either app, to use the new version.');
+    if (updateAgy(claudeMarketplaceDir(), say)) any = true;
+    if (!any) say('Neither claude, codex nor agy is on the PATH here. Update with: claude plugin marketplace update didthework && claude plugin update didthework@didthework');
+    else say('Run /reload-plugins in Claude Code, or start a new session in the other apps, to use the new version.');
     return { updated: any, marketplace: true };
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dtw-update-'));
@@ -276,7 +314,7 @@ export async function update({ force = false, say = (t) => process.stdout.write(
     fs.writeFileSync(zip, bytes);
     const fresh = path.join(tmp, 'didthework');
     execFileSync('unzip', ['-q', zip, '-d', fresh], { stdio: 'ignore' });
-    const got = JSON.parse(fs.readFileSync(path.join(fresh, '.claude-plugin', 'plugin.json'), 'utf8')).version;
+    const got = manifestVersion(fresh);
     const dir = pluginDir();
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     const old = `${dir}.old-${process.pid}`;
@@ -299,8 +337,9 @@ export async function update({ force = false, say = (t) => process.stdout.write(
         const c = run('codex', ['plugin', 'add', 'didthework@didthework']);
         say(`Codex: ${c.ok ? c.text : `not updated (${c.text})`}`);
       }
+      updateAgy(dir, say);
     }
-    say('Run /reload-plugins in Claude Code, or start a new session in either app, to use the new version.');
+    say('Run /reload-plugins in Claude Code, or start a new session in the other apps, to use the new version.');
     return { updated: true, version: got };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

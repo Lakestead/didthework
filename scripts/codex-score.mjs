@@ -18,12 +18,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { runDirectly } from './lib/main.mjs';
+import { agentFile } from './lib/files.mjs';
 import { parseAgentJson } from './lib/verify.mjs';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SCORER_FILE = path.join(HERE, '..', 'agents', 'scorer.md');
+const SCORER_FILE = agentFile('scorer');
 
 export function scorerPrompt(indexPath) {
   const raw = fs.readFileSync(SCORER_FILE, 'utf8');

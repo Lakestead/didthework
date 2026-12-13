@@ -53,6 +53,33 @@ What differs from Claude Code:
 - **Sandbox.** `dtw` writes to `~/.didthework`, reads `~/.claude` and `~/.codex`, and calls didthework.com, so in Codex its commands need permission to leave the sandbox. The hooks run outside the sandbox.
 - **Not covered yet:** the Codex IDE extension (no plugin support there), Codex cloud tasks, and Codex subagent threads, which are separate rollouts: their edits are found, but their live records are not checked against a parent session.
 
+## Grok Build
+
+Grok Build reads Claude Code plugins, so once the plugin is installed in Claude Code, Grok loads its skills, agents and hooks with no further step. To try a local checkout in one Grok session, run `grok --plugin-dir /path/to/plugin`. The commands are the same as in Claude Code (`/didthework:dtw stamp plan.md`). It was tested with Grok Build 1.0.106.
+
+What differs from Claude Code:
+
+- **Hooks.** Grok sends Claude Code's hook fields. Its file tools are `write` and `search_replace`, which the hook records like Write and Edit. Grok fires a second Stop when it shuts down, with no reply, and the hook skips it.
+- **Transcripts.** `scripts/lib/grok.mjs` reads Grok session logs (`~/.grok/sessions/<folder>/<session id>/updates.jsonl`) into the same records as Claude Code transcripts. `write` becomes Write, `search_replace` Edit, `read_file` Read and `run_terminal_command` Bash.
+- **Pre-edit content.** Grok does not record a file's content before an edit, so the hook keeps a copy after each edit, as it does for Codex.
+- **Scorer.** The scorer agent runs on the model Grok is using.
+- **Not covered yet:** Grok subagents' own tool calls.
+
+## Antigravity CLI
+
+Antigravity CLI (`agy`) does not load Claude Code plugins as they are, so the plugin carries its own manifest (`.antigravity-plugin/plugin.json`) and hooks (`hooks.json` at the plugin root). Install a local checkout with `agy plugin install /path/to/plugin` and remove it with `agy plugin uninstall didthework`. It was tested with `agy` 1.5.25.
+
+What differs from Claude Code:
+
+- **Hooks.** `scripts/agy-hook.mjs` turns Antigravity's hook input into the records the Claude Code hook makes. The prompt is `lastUserInput` at the first model call of each turn (`PreInvocation` with `invocationNum` 0). No Antigravity hook carries the reply, so at Stop it is read from the transcript. File edits are `write_file` and `edit_file`, and connector calls go through `call_mcp_tool`. The doc nudge runs from the same hook: its Stop decision becomes Antigravity's `{"decision": "continue", "reason": ...}`, and it never runs on a Stop a hook already continued.
+- **Transcripts.** `scripts/lib/antigravity.mjs` reads Antigravity conversations (`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`) into the same records as Claude Code transcripts. Antigravity keeps no tool call ids, so a call's id is `step-<n>`, the step index of its result, which is the `stepIdx` the hook gets. The working folder comes from Antigravity's `conversation_summaries.db`, which dtw only reads.
+- **Pre-edit content.** Antigravity does not record a file's content before an edit, so the hook keeps a copy after each edit, as it does for Codex.
+- **Skills.** Antigravity loads the same skills, and the commands are the same as in Claude Code (`/didthework:dtw stamp plan.md`). It does not fill in `${CLAUDE_PLUGIN_ROOT}`, so each skill also says where the plugin root is.
+- **Subagents.** A subagent is its own conversation whose parent is recorded in `conversation_summaries.db`. Its edits are read as the parent session's subagent edits, and the hook records them in the parent's live log with the subagent's conversation id in front of `step-<n>`.
+- **Update.** `dtw update` also reinstalls the plugin in Antigravity when `agy` is on the PATH and didthework is installed there, from the downloaded folder or from Claude Code's didthework marketplace folder.
+- **Scorer.** Antigravity reads plugin agents in its own format, so it skips `agents/`. `scripts/agy-score.mjs <INDEX.md>` runs the same scorer prompt in a separate `agy -p` run in the run folder, with only `read_file`, none of the person's skills, rules or hooks, and live recording off. The script checks that the run's reply is one JSON object and saves it as `scorer-output.json`. It prints `MODEL=<id>` for `finalize --model`. `scripts/agy-score.mjs <SUMMARY.md>` runs the summary judge the same way. That run's conversation is skipped when dtw looks for sessions.
+- **Antigravity build.** `agy plugin validate` reports two errors for `agents/scorer.md` and `agents/summary-judge.md`, which are in Claude Code's format (`model: opus`), and Claude Code and Grok Build both need them there. Antigravity skips them when it loads this folder, so a local install works. For release, a separate Antigravity copy is built without `agents/` (the same prompts go in `prompts/`, which `scripts/lib/files.mjs` reads) and without the Claude Code and Codex files, and it passes `agy plugin validate --strict`.
+
 ## Use
 
 In Claude Code:
@@ -113,6 +140,8 @@ Environment:
 - `DTW_HOME` is the state folder, `~/.didthework` by default (`config.json`, `work/<run-id>/`, `records/`).
 - `DTW_CLAUDE_PROJECTS` is the transcripts folder, `~/.claude/projects` by default, and dtw only reads it.
 - `DTW_CODEX_SESSIONS` is the Codex rollouts folder, `$CODEX_HOME/sessions` or `~/.codex/sessions` by default, and dtw only reads it.
+- `DTW_GROK_SESSIONS` is the Grok Build sessions folder, `$GROK_HOME/sessions` or `~/.grok/sessions` by default, and dtw only reads it.
+- `DTW_AGY_HOME` is the Antigravity CLI folder, `~/.gemini/antigravity-cli` by default, and dtw only reads it. `DTW_AGY_MODEL` and `DTW_AGY_BIN` pick the scorer's model and the `agy` binary for `agy-score.mjs`.
 - `DTW_LIVE=0` makes the hooks do nothing, the same as `dtw live off`.
 
 ## Live recording (hooks)
@@ -189,7 +218,11 @@ scripts/hook.mjs                  the hook (hashes only, silent, never fails)
 scripts/live-send.mjs             background sender for live records
 scripts/dtw.mjs                   CLI
 scripts/codex-score.mjs           runs the scorer in a separate codex exec (Codex has no plugin subagents)
-scripts/lib/*.mjs                 transcript parsing (codex.mjs for Codex rollouts), shell-write analysis, session finding, evidence, measures, quote checks, scores, git, API; connector.mjs (artifacts in outside apps), office.mjs (Office file text)
+scripts/agy-hook.mjs              Antigravity hook adapter (maps its events onto hook.mjs)
+scripts/agy-score.mjs             runs the scorer in a separate agy -p run (Antigravity skips Claude's agents/)
+scripts/lib/files.mjs             finds the agent prompts and the version in this folder or in the Antigravity build
+.antigravity-plugin/plugin.json   Antigravity manifest; hooks.json at the root holds its hooks
+scripts/lib/*.mjs                 transcript parsing (codex.mjs for Codex rollouts, grok.mjs for Grok Build, antigravity.mjs for Antigravity), shell-write analysis, session finding, evidence, measures, quote checks, scores, git, API; connector.mjs (artifacts in outside apps), office.mjs (Office file text)
 test/                             node --test suite and synthetic JSONL fixtures
 ```
 

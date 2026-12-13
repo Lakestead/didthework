@@ -278,6 +278,27 @@ test('Live when every person message, turn-final reply and artifact edit matches
   assert.equal(r.sessions[0].head, L.readHead('sess-doc-1').h);
 }));
 
+test('Live still when a stamp command runs as a turn after the last reply (Grok Build sends slash commands to the model)', withHome(async (home) => {
+  register(home);
+  const { doc, main } = docSetup();
+  const final = fs.readFileSync(doc, 'utf8');
+  await replay(main, doc);
+  fs.writeFileSync(doc, final);
+  // The stamp turn: its prompt is recorded, its text is in the saved session, and it has not
+  // ended yet, so there is no reply record for it.
+  const recs = readJsonl(main);
+  const user = recs.findLast((r) => r.type === 'user' && typeof r.message.content === 'string');
+  const ai = recs.findLast((r) => r.type === 'assistant' && r.message.content.some((b) => b.type === 'text'));
+  const cmd = '/didthework:dtw stamp plan.md';
+  await handle(JSON.stringify({ session_id: 'sess-doc-1', hook_event_name: 'UserPromptSubmit', prompt: cmd }));
+  fs.appendFileSync(main, [
+    { ...user, uuid: 'u-stamp', message: { ...user.message, content: cmd } },
+    { ...ai, uuid: 'a-stamp', message: { ...ai.message, id: 'msg-stamp', content: [{ type: 'text', text: 'The scorer finished.' }] } },
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const r = checkLive(SESS(main), [doc]);
+  assert.equal(r.claimed, 'live', r.reason);
+}));
+
 test('Self-scored with a reason: no live log', withHome(async (home) => {
   register(home);
   L.getSalt();

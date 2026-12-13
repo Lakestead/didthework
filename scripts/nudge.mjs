@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// didthework doc nudge (Claude Code). Separate from hook.mjs so live recording stays silent.
+// didthework doc nudge (Claude Code, and Antigravity through agy-hook.mjs). Separate from hook.mjs
+// so live recording stays silent.
 //
 // PostToolUse on Write, Edit, MultiEdit: if the file is a document, add the characters written to
 // a per-session tally under $DTW_HOME/nudge/<session>.json. Nothing is printed.

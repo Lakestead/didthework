@@ -24,6 +24,8 @@ import path from 'node:path';
 import { shellWrites } from './shell.mjs';
 import { cleanPersonText, classifyUserText, canonText } from './text.mjs';
 import { isCodexRollout, parseCodexRollout } from './codex.mjs';
+import { isGrokSession, parseGrokSession } from './grok.mjs';
+import { isAgySession, parseAgySession, agySubagentFiles } from './antigravity.mjs';
 
 export { cleanPersonText, classifyUserText, canonText };
 
@@ -137,6 +139,8 @@ function toolResultText(block) {
 // `sidechain` is true for subagent files: their user turns are AI-written prompts and are dropped.
 export function parseTranscript(file, { sidechain = false, relayPrompts = null } = {}) {
   if (isCodexRollout(file)) return parseCodexRollout(file, { sidechain, relayPrompts });
+  if (isGrokSession(file)) return parseGrokSession(file, { sidechain, relayPrompts });
+  if (isAgySession(file)) return parseAgySession(file, { sidechain, relayPrompts });
   const recs = readJsonl(file);
   const out = [];
   let cwd = null;
@@ -226,6 +230,8 @@ export function parseTranscript(file, { sidechain = false, relayPrompts = null }
 // The subagent transcripts that belong to a session file.
 export function subagentFiles(sessionFile) {
   if (isCodexRollout(sessionFile)) return []; // Codex subagent threads are separate rollouts
+  if (isGrokSession(sessionFile)) return []; // Grok subagent tool calls are not read yet
+  if (isAgySession(sessionFile)) return agySubagentFiles(sessionFile); // child conversations
   const dir = path.join(sessionFile.replace(/\.jsonl$/, ''), 'subagents');
   let names = [];
   try {

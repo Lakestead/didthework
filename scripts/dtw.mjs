@@ -75,12 +75,13 @@ import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
 import { pruneVersions } from './lib/codex.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
+import { agentFile } from './lib/files.mjs';
 
 export const SCORER_VERSION = '0.5.0';
 // Stamp ids: 7 characters before November 26, 2026, 12 since.
 const ID_RE = /^[0-9A-Za-z]{6,12}$/;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const SCORER_FILE = path.join(HERE, '..', 'agents', 'scorer.md');
+const SCORER_FILE = agentFile('scorer');
 
 function die(msg, code = 1) {
   process.stderr.write(`dtw: ${msg}\n`);

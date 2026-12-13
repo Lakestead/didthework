@@ -1,11 +1,14 @@
-// Finds the Claude Code and Codex sessions that produced an artifact. Read-only on
-// ~/.claude/projects and ~/.codex/sessions.
+// Finds the Claude Code, Codex, Grok Build and Antigravity sessions that produced an artifact.
+// Read-only on ~/.claude/projects, ~/.codex/sessions, ~/.grok/sessions and
+// ~/.gemini/antigravity-cli.
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadSession, editedPath, wikiReadPath, parentSessionOf, shellTouch, relayPromptsFrom, RELAY_NEEDLES } from './transcript.mjs';
 import { allRollouts, codexSessionsDir, isCodexRollout, readRolloutBytes, rolloutById, rolloutMayTouch } from './codex.mjs';
+import { allGrokSessions, grokSessionsDir, isGrokSession, grokSessionById, grokSiblings, grokMayTouch } from './grok.mjs';
+import { allAgySessions, agyBrainDir, isAgySession, agySessionById, agySiblings, agyMayTouch, agyParentOf } from './antigravity.mjs';
 import { classify, sameTypeRef, resultFailed, unwrapResult, isTextRead } from './connector.mjs';
 import { isOfficeFile } from './office.mjs';
 
@@ -49,7 +52,7 @@ function scan(files, needles, minMtime = 0, codex = {}) {
   const bufs = needles.map((n) => Buffer.from(n, 'utf8'));
   const hits = needles.map(() => []);
   for (const f of files) {
-    const isCodex = isCodexRollout(f);
+    const isCodex = isCodexRollout(f) || isGrokSession(f) || isAgySession(f);
     const floor = Math.max(minMtime, isCodex ? codex.minMtime || 0 : 0);
     if (floor) {
       try {
@@ -61,7 +64,7 @@ function scan(files, needles, minMtime = 0, codex = {}) {
     const b = readBytes(f);
     if (!b) continue;
     const found = bufs.map((n) => b.includes(n));
-    if (isCodex && codex.check && found.some(Boolean) && !codex.check(b)) continue;
+    if (isCodex && codex.check && found.some(Boolean) && !codex.check(b, f)) continue;
     found.forEach((hit, i) => {
       if (hit) hits[i].push(f);
     });
@@ -81,9 +84,9 @@ function readBytes(f) {
   }
 }
 
-// Claude Code transcripts plus Codex rollouts.
+// Claude Code transcripts plus Codex rollouts, Grok Build session logs and Antigravity transcripts.
 function allSessionFiles() {
-  return [...allTranscripts(projectsDir()), ...allRollouts(codexSessionsDir())];
+  return [...allTranscripts(projectsDir()), ...allRollouts(codexSessionsDir()), ...allGrokSessions(grokSessionsDir()), ...allAgySessions(agyBrainDir())];
 }
 
 // Candidate session files for `needles`, and the prompts AI sessions sent into other sessions
@@ -104,14 +107,14 @@ function candidatesAndRelays(needles, codex = {}) {
   }
   if (!Number.isFinite(start)) return { cands, relayPrompts: new Set() };
   // The relay markers are Claude Code tool calls, so only Claude Code transcripts can hold them.
-  const relayFiles = scan(all.filter((f) => !isCodexRollout(f)), RELAY_NEEDLES, start - 3_600_000).flat();
+  const relayFiles = scan(all.filter((f) => !isCodexRollout(f) && !isGrokSession(f) && !isAgySession(f)), RELAY_NEEDLES, start - 3_600_000).flat();
   return { cands, relayPrompts: relayPromptsFrom([...new Set(relayFiles)]) };
 }
 
 function sessionFilesFor(candidates) {
   const set = new Set();
   for (const f of candidates) {
-    const parent = parentSessionOf(f);
+    const parent = isAgySession(f) ? agyParentOf(f) : parentSessionOf(f);
     if (fs.existsSync(parent)) set.add(parent);
   }
   return [...set].sort();
@@ -219,7 +222,8 @@ export function findDocSessions(docPath) {
   // Prefilter on the file name: shell edits often name the file relative to a `cd`.
   // Codex sessions that only mention the name (very common for names like plan.md) are skipped
   // before the full parse: one of their edits or shell commands must name the file.
-  const { cands, relayPrompts } = candidatesAndRelays([path.basename(abs)], office ? {} : { check: (b) => rolloutMayTouch(b, path.basename(abs)) });
+  const mayTouch = (b, f) => (isGrokSession(f) ? grokMayTouch(b, path.basename(abs)) : isAgySession(f) ? agyMayTouch(b, path.basename(abs)) : rolloutMayTouch(b, path.basename(abs)));
+  const { cands, relayPrompts } = candidatesAndRelays([path.basename(abs)], office ? {} : { check: mayTouch });
   const out = [];
   for (const sf of sessionFilesFor(cands)) {
     const s = loadSession(sf, { relayPrompts });
@@ -283,7 +287,7 @@ export function sessionFileById(id) {
     const f = path.join(root, d, `${id}.jsonl`);
     if (fs.existsSync(f)) return f;
   }
-  return rolloutById(id);
+  return rolloutById(id) || grokSessionById(id) || agySessionById(id);
 }
 
 // Sessions that shaped the artifact without changing it: in the same project folders as the
@@ -291,8 +295,9 @@ export function sessionFileById(id) {
 // path) or the AI read it (`paths`), at a time within [from, to]. Producing sessions excluded.
 export function findRelatedSessions({ producing, names, paths, from, to, relayPrompts = null, extraHit = null }) {
   const exclude = new Set(producing.map((s) => s.file));
-  const dirs = [...new Set(producing.map((s) => path.dirname(s.file)))];
-  const files = [];
+  const own = (f) => isGrokSession(f) || isAgySession(f);
+  const dirs = [...new Set(producing.filter((s) => !own(s.file)).map((s) => path.dirname(s.file)))];
+  const files = [...new Set(producing.filter((s) => own(s.file)).flatMap((s) => (isGrokSession(s.file) ? grokSiblings(s.file) : agySiblings(s.file))))];
   for (const d of dirs) {
     let ents = [];
     try {
@@ -342,7 +347,7 @@ export function explicitSessions(ids, producing, relayPrompts = null) {
   for (const id of ids) {
     if (have.has(id)) continue;
     const f = sessionFileById(id);
-    if (!f) throw new Error(`no session ${id} under ${projectsDir()} or ${codexSessionsDir()}`);
+    if (!f) throw new Error(`no session ${id} under ${projectsDir()}, ${codexSessionsDir()}, ${grokSessionsDir()} or ${agyBrainDir()}`);
     const s = loadSession(f, { relayPrompts });
     const ts = s.records.map((r) => r.t).filter(Boolean);
     out.push({ ...s, role: 'related', explicit: true, touches: 0, shellTouches: 0, firstTouch: ts[0], lastTouch: ts[ts.length - 1] });
