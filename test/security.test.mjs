@@ -103,7 +103,9 @@ test('a mark is accepted only when didthework signed it and it is about the stam
     const changed = Buffer.from(JSON.stringify({ ...good.statement, t: 5 }), 'utf8').toString('base64url');
     bad({ ...good, proof: `https://didthework.com/v#${changed}.${sig}` }, /not signed by a didthework key/);
     assert.deepEqual(verifyToken(`${body}.${sig}`), good.statement);
-    assert.equal(verifyToken(`${body}.${sig.slice(0, -1)}A`), null);
+    // One character of the signature changed. The first one, because the last character of a
+    // 64-byte signature holds only two bits and is already "A" about one time in four.
+    assert.equal(verifyToken(`${body}.${sig[0] === 'A' ? 'B' : 'A'}${sig.slice(1)}`), null);
     assert.equal(verifyToken(`${Buffer.from('[1]').toString('base64url')}.${sig}`), null);
     // the statement is about this stamp
     bad(good, /another stamp/, { ...expect, id: 'ZZZZZZZZZZZZ' });
@@ -547,7 +549,7 @@ test('delete-account: an account with a passkey is deleted on its page, and a to
   try {
     const first = await run(['delete-account', 'tester'], env);
     assert.equal(first.code, 0, first.stderr);
-    assert.equal(first.stdout, 'This account has a passkey, so the deletion is confirmed on your account page. Run dtw open, choose Delete account there, then run dtw delete-account tester again to clear this computer.\n');
+    assert.equal(first.stdout, 'This account has a passkey, so the deletion is confirmed on your account page. Run dtw open, choose Delete account there, then run dtw delete-account tester again to clear this computer. If you have lost your only passkey, run dtw delete-account tester --lost-passkey, and the account is deleted after seven days.\n');
     assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')), cfg, 'nothing on this computer changed');
     assert.deepEqual(seen[0].body, { confirm: 'tester' });
 
@@ -632,5 +634,44 @@ test('test files name no client and no real mail address', () => {
     assert.ok(!text.toLowerCase().includes(client.toLowerCase()), `${f} names a client`);
     assert.ok(!text.toLowerCase().includes(company), `${f} names a real company`);
     for (const m of text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[a-z]{2,}\b/g) || []) assert.match(m, /@example\.(com|org)$/, `${f}: ${m}`);
+  }
+});
+
+test('delete-account --lost-passkey: the site starts a seven-day wait, nothing here is cleared, and each session start warns until it is stopped', async () => {
+  const cfg = { handle: 'tester', token: TOKEN, name: 'T Ester' };
+  const h = home([], cfg);
+  const cfgPath = path.join(h, 'config.json');
+  const due = new Date(Date.now() + 7 * 86400_000).toISOString();
+  const { s, seen, api } = await listen((req) => (req.url === '/api/me' && req.method === 'DELETE' ? [202, { pending: true, delete_after: due }] : [404, {}]));
+  const env = { DTW_HOME: h, DTW_API: api };
+  try {
+    const r = await run(['delete-account', 'tester', '--lost-passkey'], env);
+    assert.equal(r.code, 0, r.stderr);
+    const day = due.slice(0, 10);
+    assert.equal(r.stdout, `@tester is set to be deleted on ${day}. Until then the account works as before, and a passkey of the account can stop the deletion on the account page (dtw open). After ${day}, run dtw delete-account tester again to clear this computer.\n`);
+    assert.deepEqual(seen[0].body, { confirm: 'tester', lost_passkey: true });
+    assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')), cfg, 'the token stays until the account is gone');
+  } finally {
+    s.close();
+  }
+  const before = process.env.DTW_HOME;
+  process.env.DTW_HOME = h;
+  try {
+    const { sessionNote, noteDeletion } = await import('../scripts/lib/onboard.mjs');
+    const note = sessionNote(cfg, {});
+    assert.match(note, new RegExp(`\\(@tester\\) is set to be deleted on ${due.slice(0, 10)}`));
+    assert.match(note, /Keep my account/);
+    assert.match(note, /\/didthework:dtw rotate/);
+    assert.equal(sessionNote(cfg, {}), note, 'said again at the next session');
+    assert.match(sessionNote(cfg, { codex: true }), /\$dtw open/);
+    // the site's next answer no longer carries it (a passkey stopped it): the warning ends
+    noteDeletion(null);
+    assert.doesNotMatch(String(sessionNote(cfg, {})), /set to be deleted/);
+    // a date already passed says nothing
+    noteDeletion(new Date(Date.now() - 1000).toISOString());
+    assert.doesNotMatch(String(sessionNote(cfg, {})), /set to be deleted/);
+  } finally {
+    if (before === undefined) delete process.env.DTW_HOME;
+    else process.env.DTW_HOME = before;
   }
 });

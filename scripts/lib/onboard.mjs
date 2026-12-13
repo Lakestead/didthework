@@ -64,6 +64,16 @@ export function noteLatest(version) {
   writeState({ ...s, latest: version, latest_seen_at: new Date().toISOString() });
 }
 
+// A deletion of the account that is waiting on the site (asked for with --lost-passkey), as the
+// site reported it with a live head, or null once it is no longer waiting.
+export function noteDeletion(when) {
+  const s = readState();
+  const next = typeof when === 'string' && Number.isFinite(Date.parse(when)) ? when : null;
+  if ((s.delete_after || null) === next) return;
+  const { delete_after, ...rest } = s;
+  writeState(next ? { ...rest, delete_after: next } : rest);
+}
+
 const registered = (cfg) => !!(cfg && (cfg.token || cfg.secrets_in_keychain));
 
 // The note for the agent at session start, or null. `codex` picks the command form to show.
@@ -74,6 +84,10 @@ export function sessionNote(cfg, { codex = false } = {}) {
     if (s.setup_offered_at) return null;
     writeState({ ...s, setup_offered_at: new Date().toISOString() });
     return `The didthework plugin is installed but not set up on this computer. Early in this session, at a natural pause, offer the person once, in one short sentence, to set it up, which takes about two minutes. Do not offer again. If they agree, run \`${CLI} setup\` and follow what it prints. The person can also type \`${cmd} setup\` themselves.`;
+  }
+  // A waiting deletion comes first, at every session start, because the person may not have asked for it.
+  if (s.delete_after && Date.parse(s.delete_after) > Date.now()) {
+    return `The didthework account on this computer${cfg.handle ? ` (@${cfg.handle})` : ''} is set to be deleted on ${s.delete_after.slice(0, 10)}, because someone asked for that with the account's token and said its passkey was lost. Tell the person this in one sentence at the start of this session. If they did not ask for it, they can stop it by running \`${cmd} open\`, choosing Keep my account on the page and confirming with their passkey, and then running \`${cmd} rotate\` to replace the token.`;
   }
   const installed = installedVersion();
   if (s.latest && newer(s.latest, installed) && s.update_offered !== s.latest) {

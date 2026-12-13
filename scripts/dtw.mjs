@@ -37,7 +37,8 @@
 //   dtw update [--force]             download the newest version from your download link and reinstall it
 //   dtw open
 //   dtw rotate                      new account token; signs out every browser, voids old sign-in links
-//   dtw delete-account [handle]     delete the account on the site (asks for the handle to confirm)
+//   dtw delete-account [handle]     delete the account on the site (asks for the handle to confirm);
+//                                   --lost-passkey starts a seven-day wait when the only passkey is lost
 //
 // Privacy: conversation text and artifact text stay on this machine, and so do your stamps: the site
 // keeps nothing per stamp (November 28, 2026). It computes the scores, signs the mark, hands back a
@@ -58,7 +59,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkNotes, checkNotices, savedChecks, listChecks, checkEmail, checkCode, checkGithub, checkClear, forgetChecks } from './lib/check.mjs';
 import { runDirectly } from './lib/main.mjs';
-import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer } from './lib/onboard.mjs';
+import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer, noteDeletion } from './lib/onboard.mjs';
 import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, exportText } from './lib/office.mjs';
@@ -1249,16 +1250,25 @@ function status() {
 
 // Delete the account on the site. The handle is typed again so it cannot happen by accident. The
 // stamps, records and marks on this computer stay; only the token and saved name checks go.
-async function deleteAccount(typed) {
+async function deleteAccount(typed, flags = {}) {
   const cfg = readConfig();
   if (!cfg?.token) die('not registered, so there is no account to delete');
   if (typed !== cfg.handle) die(`This deletes your didthework account @${cfg.handle} for good: your passkeys and name checks go, the handle can never be registered again, and you would start over with a new handle. Marks you already made keep working, and your stamps stay on this computer. To go ahead, run: dtw delete-account ${cfg.handle}`);
-  const r = await request('DELETE', '/api/me', { body: { confirm: cfg.handle }, token: cfg.token });
+  const lost = flags['lost-passkey'] === true;
+  const r = await request('DELETE', '/api/me', { body: { confirm: cfg.handle, ...(lost ? { lost_passkey: true } : {}) }, token: cfg.token });
   // An account with a passkey is deleted on its account page, where the passkey confirms it
   // (December 7, 2026, Karl Wirth), so a token that got out cannot delete the account. Nothing on
   // this computer changes until the site no longer knows the token.
   if (r.status === 403 && r.data?.need_passkey === true) {
-    process.stdout.write(`This account has a passkey, so the deletion is confirmed on your account page. Run dtw open, choose Delete account there, then run dtw delete-account ${cfg.handle} again to clear this computer.\n`);
+    process.stdout.write(`This account has a passkey, so the deletion is confirmed on your account page. Run dtw open, choose Delete account there, then run dtw delete-account ${cfg.handle} again to clear this computer. If you have lost your only passkey, run dtw delete-account ${cfg.handle} --lost-passkey, and the account is deleted after seven days.\n`);
+    return;
+  }
+  // A lost only passkey (December 12, 2026, Karl Wirth): the site waits seven days and then deletes
+  // the account, and until then a passkey of the account can stop it on the account page.
+  if (r.status === 202 && r.data?.pending === true && typeof r.data.delete_after === 'string') {
+    noteDeletion(r.data.delete_after);
+    const day = r.data.delete_after.slice(0, 10);
+    process.stdout.write(`@${cfg.handle} is set to be deleted on ${day}. Until then the account works as before, and a passkey of the account can stop the deletion on the account page (dtw open). After ${day}, run dtw delete-account ${cfg.handle} again to clear this computer.\n`);
     return;
   }
   // 401: the token no longer works, which is what the site answers once the account was deleted
@@ -1267,6 +1277,7 @@ async function deleteAccount(typed) {
   if (!r.ok && !gone) die(`the account was not deleted (${r.status}): ${r.data?.error || 'no answer from the site'}`);
   const { token, pending_token, checks, github_check, ...rest } = readConfig();
   writeConfig({ ...rest, deleted: new Date().toISOString() }, { remove: ['token', 'pending_token'] });
+  noteDeletion(null);
   if (gone) process.stdout.write(`The site no longer knows @${cfg.handle}, so the account was already deleted. The token and saved name checks were cleared from this computer, and your stamps and records are still in ${dtwHome()}. To use didthework again, run dtw register <a new handle>.\n`);
   else process.stdout.write(`Deleted @${cfg.handle} from didthework.com. Your stamps and records are still in ${dtwHome()}. To use didthework again, run dtw register <a new handle>.\n`);
 }
@@ -1576,7 +1587,7 @@ async function main() {
     else if (cmd === 'open') await open();
     else if (cmd === 'check') await check(pos);
     else if (cmd === 'rotate') await rotate();
-    else if (cmd === 'delete-account') await deleteAccount(pos[0]);
+    else if (cmd === 'delete-account') await deleteAccount(pos[0], flags);
     else if (cmd === 'trends') await trends(flags);
     else if (cmd === 'migrate') await migrate();
     else if (cmd === 'export') exportBackup(pos[0]);

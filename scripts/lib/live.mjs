@@ -20,7 +20,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { classifyUserText, canonText } from './text.mjs';
 import { readConfig, apiBase } from './api.mjs';
-import { noteLatest } from './onboard.mjs';
+import { noteLatest, noteDeletion } from './onboard.mjs';
 
 export const ZERO_HASH = '0'.repeat(64);
 export const LIVE_TYPES = ['session_start', 'prompt', 'response', 'file', 'tool'];
@@ -370,6 +370,7 @@ export async function flushLive({ timeoutMs = 5000, batch = 100 } = {}) {
     try {
       const r = await postHeads(cfg.token, part.map(({ session_id, seq, h }) => ({ session_id, seq, h })), timeoutMs);
       if (r.status === 200 && r.data?.latest) noteLatest(r.data.latest);
+      if (r.status === 200 && r.data && typeof r.data === 'object') noteDeletion(r.data.delete_after || null);
       if (r.status !== 200 || !Array.isArray(r.data?.accepted)) {
         out.failed++;
         out.errors.push(`${r.status} ${r.data?.error || ''}`.trim());
