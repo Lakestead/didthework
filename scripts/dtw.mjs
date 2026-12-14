@@ -1195,7 +1195,7 @@ async function register(handle) {
   if (resp.status === 409) die(`handle "${handle}" is taken`);
   if (!resp.ok || !resp.data?.token) die(`register failed (${resp.status}): ${JSON.stringify(resp.data)}`);
   const p = writeConfig({ handle: resp.data.handle || handle, token: resp.data.token });
-  process.stdout.write(`Registered as ${resp.data.handle || handle}, and your token is saved to ${p} (mode 600).\nNext, run dtw open and add a passkey so you can sign stamps.\n`);
+  process.stdout.write(`Registered as ${resp.data.handle || handle}, and your token is saved to ${p} (mode 600).\nNext, run dtw open and add a passkey so you can sign stamps.\nYou agree to the terms (${apiBase()}/terms) when you add your passkey.\n`);
 }
 
 // Targets are kept on this machine (November 28, 2026).
