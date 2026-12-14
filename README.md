@@ -1,6 +1,10 @@
 # didthework plugin for Claude Code and Codex
 
-This plugin scores your contribution to a document or a code commit you made with Claude Code or Codex, and it attaches a short score line whose link carries the scores, signed by didthework, so anyone can check them in a browser:
+didthework scores your part in a document or commit you made with an AI agent. It reads the agent's session records on your computer, and a scoring agent on your own Claude plan lists who supplied the direction, insights, questions and research. Code measures who drafted and edited the text. You see the scores before anything is saved, and you sign the result with a passkey on didthework.com. The plugin then adds a short score line with a link anyone can open to check the scores.
+
+Conversation text and artifact text stay on your machine. didthework.com receives your name, the scores and the counts behind them, and SHA-256 hashes of the artifact. It signs the mark and keeps nothing about the stamp. Privacy policy: https://didthework.com/privacy
+
+It is made for Claude Code, Codex, Grok Build and Antigravity CLI, and it has not been tested in Cowork. A score line on a doc and the trailer on a commit look like this:
 
 ```
 didthework · Karl Wirth · Thinking 4 · Writing 1 · Understanding 3 · Final · https://didthework.com/v#eyJ2IjoxLCJrZXki…
@@ -9,6 +13,8 @@ Did-The-Work-Proof: https://didthework.com/v#eyJ2IjoxLCJrZXki…
 ```
 
 Scoring runs on your machine, on your own Claude or ChatGPT plan. Conversation text and artifact text never leave the machine, and the only things sent are the stamp payload (your name, who-did-what items without summaries, measured character counts scaled to shares, the word count of a document, SHA-256 hashes of the artifact) and the live chain heads and records (keyed hashes, never text). didthework computes the scores, signs the mark and keeps nothing about the stamp. Your stamps, trends and targets live only in `~/.didthework` (back them up with `dtw export`). Each saved stamp record keeps the short quote behind every credit, so you can see why you got it, and those quotes stay on your machine too. On a Mac, `dtw keychain` moves your token into the Keychain. You then sign the stamp with a passkey on didthework.com, where you pick Sketch, Draft or Final and tick the key claims you stand behind.
+
+To tell you when a new version is out, the plugin asks didthework.com for the newest version number. `dtw update` downloads that version as a zip from your download link, checks its Ed25519 signature against the release key built into the plugin, and installs it only if the signature matches. Nothing is installed without your yes.
 
 ## Install
 
@@ -153,7 +159,7 @@ Environment:
 
 ## Live recording (hooks)
 
-`hooks/hooks.json` runs `scripts/hook.mjs` on SessionStart, UserPromptSubmit, Stop and PostToolUse (Write, Edit, MultiEdit, NotebookEdit and connector `mcp__*` tools; `apply_patch` in Codex). Each event appends one record to `~/.didthework/live/<session_id>.jsonl`: `{seq, type, t, sha256, prev_hash, ref, path, h}`, where `sha256` is an HMAC-SHA256 of the content keyed by a key made for that session from a random local salt (`live/salt`), `ref` is the tool_use id for file events, `path` is the keyed hash of the file path, and `h` chains the record to the previous one. No text is stored. A detached `scripts/live-send.mjs` posts the head of each chain to `/api/live/head` about every five minutes, and the full chain goes with the stamp; if the network is down the heads wait for the next hook or `dtw live flush`. The hook prints nothing, always exits 0, takes about 25 to 35 ms (mostly node start-up), and does nothing if you are not registered or turned it off.
+`hooks/hooks.json` runs `scripts/hook.mjs` on SessionStart, UserPromptSubmit, Stop and PostToolUse (Write, Edit, MultiEdit, NotebookEdit and connector `mcp__*` tools; `apply_patch` in Codex). Each event appends one record to `~/.didthework/live/<session_id>.jsonl`: `{seq, type, t, sha256, prev_hash, ref, path, h}`, where `sha256` is an HMAC-SHA256 of the content keyed by a key made for that session from a random local salt (`live/salt`), `ref` is the tool_use id for file events, `path` is the keyed hash of the file path, and `h` chains the record to the previous one. No text is stored. A detached `scripts/live-send.mjs` posts the head of each chain to `/api/live/head` about every five minutes, and the full chain goes with the stamp; if the network is down the heads wait for the next hook or `dtw live flush`. At the start of a session the hook may add one note for the agent, saying that didthework is not set up yet or that a newer version is out, and the agent offers it to you once. Otherwise the hook prints nothing. It always exits 0, takes about 25 to 35 ms (mostly node start-up), and does nothing if you are not registered or turned it off.
 
 At finalize, each producing session's transcript is compared with its live log (code in `scripts/lib/livecheck.mjs`). If all match, the stamp claims Recorded Live and the site checks it holds the same chain head and count, received on time. Otherwise the stamp is Self-scored and says why.
 

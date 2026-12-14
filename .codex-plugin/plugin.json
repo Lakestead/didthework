@@ -1,8 +1,8 @@
 {
   "name": "didthework",
-  "version": "0.21.1",
+  "version": "0.21.2",
   "description": "Scores your contribution to each doc or commit you make with AI and attaches a short public score line linking to didthework.com. Conversation text stays on your machine.",
-  "author": { "name": "Karl Wirth" },
+  "author": { "name": "Lakestead" },
   "homepage": "https://didthework.com",
   "license": "SEE LICENSE IN LICENSE",
   "keywords": ["contribution", "attribution", "ai-disclosure", "codex"],
