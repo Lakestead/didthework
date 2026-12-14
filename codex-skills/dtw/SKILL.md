@@ -38,7 +38,7 @@ Do these steps in order. Do not skip the confirmation in step 2.
    - the trust line (Recorded Live, or Self-scored with its reason) and the key claims (they stay on this machine until the person ticks them on the sign page)
    Explain that scores cannot be edited: if something looks wrong, the fix is to add the missing context in a session (with its substance) and stamp again.
 
-5. **Save on request.** Ask whether to save the stamp, and say it is saved on this computer only: didthework signs the mark and keeps nothing about the stamp. If yes, run the same finalize command without `--dry-run`. If they are not registered, offer `DTW register <handle>` first.
+5. **Save on request.** Ask whether to save the stamp, and say it is saved on this computer only: didthework signs the mark and keeps nothing that lists your work. If yes, run the same finalize command without `--dry-run`. If they are not registered, offer `DTW register <handle>` first.
    - For a doc, finalize writes the score line `didthework · <Name> · Thinking N · Writing N · Understanding N · Not signed · https://didthework.com/v#...` at the end of the file. Show the line. Its link is the signed mark: it carries the scores, and a reader who opens it checks them in their own browser.
    - For a commit, do not add the trailer yet: the status is set when signing.
 
