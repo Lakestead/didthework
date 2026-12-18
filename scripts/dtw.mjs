@@ -79,6 +79,7 @@ import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
 import { pruneVersions } from './lib/codex.mjs';
 import { snapDir, loadSnapshots } from './lib/officesnap.mjs';
 import { checkpointDir, loadCheckpoints, checkpointRecords, handTouches } from './lib/checkpoint.mjs';
+import { gitRootFor } from './lib/filecopies.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
 import { agentFile } from './lib/files.mjs';
@@ -477,6 +478,19 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     ({ related, window: relWindow } = addRelated(sessions, { names: [path.basename(abs), abs], paths: [abs], noRelated, sessionIds: wanted }));
     const taken = new Set(related.map((s) => s.file));
     candidates = found.filter((c) => !taken.has(c.file));
+    // Working-tree checkpoints of a document git sees (December 17, 2026): the same turn-boundary
+    // observations commits get. A document git does not see (outside a repository, or ignored)
+    // has the hook's turn copies instead (filecopies.mjs), which loadSession adds to the sessions.
+    if (!office) {
+      const gitRoot = gitRootFor(abs);
+      if (gitRoot) {
+        const firsts = sessions.map((s) => Date.parse(s.firstTouch)).filter((x) => !Number.isNaN(x));
+        const fileAbs = fs.realpathSync(abs);
+        checkpointsFor(gitRoot, [fileAbs], null, firsts.length ? Math.min(...firsts) : 0, Date.now()).merge(sessions);
+        // checkpoint records name the file by its real path; the tracker uses `abs`
+        if (fileAbs !== abs) for (const s of sessions) s.records = s.records.map((r) => (r.kind === 'checkpoint' && r.path === fileAbs ? { ...r, path: abs } : r));
+      }
+    }
     built = buildEvents([...sessions, ...related], targets, { kind, cutAfterLastTouch: true, related: relWindow, extraTouches, cutIds, ...(snaps?.size ? { officeSnaps: { snaps, path: abs } } : {}) });
     const raw = office ? officeText(abs) : fs.readFileSync(abs, 'utf8');
     artifactText = normalizeArtifact(raw);

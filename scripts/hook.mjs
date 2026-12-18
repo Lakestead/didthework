@@ -24,8 +24,11 @@ import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/c
 import { GROK_FILE_TOOLS } from './lib/grok.mjs';
 import { snapshotAfterShell, snapDir } from './lib/officesnap.mjs';
 import { takeCheckpoint, checkpointDir } from './lib/checkpoint.mjs';
+import { keepEditCopy, rememberPath, copyTurn } from './lib/filecopies.mjs';
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...GROK_FILE_TOOLS]);
+// Claude Code edits whose file is copied after the edit (filecopies.mjs, December 17, 2026).
+const CC_COPY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 const SENDER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'live-send.mjs');
 
 // The last assistant text in a transcript, read from its tail. Fallback for Stop when the hook
@@ -116,9 +119,23 @@ export function eventsFor(input, salt) {
       .map((f) => {
         const data = readForHash(f.abs);
         // Only a file inside the session's working folder is copied (December 7, 2026).
-        if (Buffer.isBuffer(data) && insideFolder(input.cwd, f.abs)) saveVersion(String(input.session_id || ''), f.ref, data);
+        if (Buffer.isBuffer(data) && insideFolder(input.cwd, f.abs)) {
+          saveVersion(String(input.session_id || ''), f.ref, data);
+          rememberPath(String(input.session_id || ''), f.abs, data);
+        }
         return fileEvent(f.abs, f.ref, salt, data);
       });
+  }
+  // Claude Code often leaves the content before an Edit out of its transcript: keep the file as it
+  // is after the edit, read once for both the hash and the copy (filecopies.mjs, option A).
+  if (input.hook_event_name === 'PostToolUse' && CC_COPY_TOOLS.has(input.tool_name)) {
+    const f = input.tool_input?.file_path;
+    if (typeof f !== 'string' || !f) return [];
+    const abs = path.resolve(input.cwd || '/', f);
+    const ref = typeof input.tool_use_id === 'string' && REF_RE.test(input.tool_use_id) ? input.tool_use_id : '';
+    const data = readForHash(abs);
+    if (ref) keepEditCopy(input, data);
+    return [fileEvent(abs, ref, salt, data)];
   }
   const one = eventFor(input, salt);
   // Grok Build keeps no pre-edit content either: keep the file as it is after the edit, on this
@@ -128,7 +145,10 @@ export function eventsFor(input, salt) {
     const abs = typeof f === 'string' ? path.resolve(input.cwd || '/', f) : null;
     const data = abs ? readForHash(abs) : null;
     // As for Codex, only a file inside the session's working folder is copied.
-    if (Buffer.isBuffer(data) && insideFolder(input.cwd, abs)) saveVersion(String(input.session_id || ''), one.ref, data);
+    if (Buffer.isBuffer(data) && insideFolder(input.cwd, abs)) {
+      saveVersion(String(input.session_id || ''), one.ref, data);
+      rememberPath(String(input.session_id || ''), abs, data);
+    }
   }
   return one ? [one] : [];
 }
@@ -155,12 +175,20 @@ export async function handle(raw) {
       // never fail the session
     }
   }
-  // A working-tree checkpoint at each turn boundary (checkpoint.mjs, December 17, 2026): which
-  // files differ from HEAD, and a copy of each that changed, kept on this machine. Taken before
-  // the event is recorded so a prompt's checkpoint is done before the agent can write anything.
+  // Turn boundaries (December 17, 2026). A working-tree checkpoint covers the files git sees
+  // (checkpoint.mjs); the files this session's agent edited that it does not cover (outside a git
+  // working tree, ignored by git, or too large for it) get a turn copy (filecopies.mjs). Both are
+  // taken before the event is recorded, so a prompt's copies are done before the agent can write
+  // anything. Kept on this machine only.
   if (input.hook_event_name === 'UserPromptSubmit' || input.hook_event_name === 'Stop') {
+    let cp = null;
     try {
-      if (process.env.DTW_CHECKPOINTS !== '0') takeCheckpoint(input);
+      if (process.env.DTW_CHECKPOINTS !== '0') cp = takeCheckpoint(input);
+    } catch {
+      // never fail the session
+    }
+    try {
+      copyTurn(input, new Date(), { checkpoint: cp });
     } catch {
       // never fail the session
     }

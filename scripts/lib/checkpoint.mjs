@@ -34,7 +34,8 @@ export const CP_MAX_BYTES = 512 * 1024;
 export const CP_MAX_FILES = 300;
 const GIT_TIMEOUT_MS = 2500;
 const SAFE = /^[A-Za-z0-9_-]{1,100}$/;
-const SECRET = /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?(\.[a-z]+)?)$|\.(pem|key|p12|pfx|keystore|jks)$/i;
+// Also used by filecopies.mjs, so both kinds of turn copy skip the same names.
+export const SECRET = /(^|\/)(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?(\.[a-z]+)?)$|\.(pem|key|p12|pfx|keystore|jks)$/i;
 
 export function checkpointDir() {
   return path.join(process.env.DTW_HOME || path.join(os.homedir(), '.didthework'), 'live', 'checkpoints');

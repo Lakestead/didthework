@@ -26,6 +26,7 @@ import { cleanPersonText, classifyUserText, canonText } from './text.mjs';
 import { isCodexRollout, parseCodexRollout } from './codex.mjs';
 import { isGrokSession, parseGrokSession } from './grok.mjs';
 import { isAgySession, parseAgySession, agySubagentFiles } from './antigravity.mjs';
+import { fillOriginalFile, turnSnapshots } from './filecopies.mjs';
 
 export { cleanPersonText, classifyUserText, canonText };
 
@@ -215,6 +216,9 @@ export function parseTranscript(file, { sidechain = false, relayPrompts = null }
     const onlyAttachments = /^(\[(image|document) attached\]\s*)+$/.test(text);
     if (text && !(onlyAttachments && relayed.length)) out.push({ kind: 'person', t, text, cwd: r.cwd });
   }
+  // Edits whose pre-edit content Claude Code did not record: rebuilt from the copy the live hook kept
+  // after the edit, when it undoes to exactly one answer (filecopies.mjs, December 17, 2026).
+  fillOriginalFile(sessionId || path.basename(file, '.jsonl'), out);
   // The file a wiki tool call read or changed, from its result.
   const wiki = new Map(out.filter((x) => x.kind === 'tool_use' && (isWikiEdit(x.name) || isWikiRead(x.name))).map((x) => [x.id, x]));
   if (wiki.size) {
@@ -255,6 +259,9 @@ export function loadSession(sessionFile, { relayPrompts = null } = {}) {
   const main = parseTranscript(sessionFile, { relayPrompts });
   const records = main.records.map((r, i) => ({ ...r, seq: i }));
   let seq = records.length;
+  // Copies the live hook kept at each prompt and reply of this session, read as snapshots
+  // (filecopies.mjs, December 17, 2026).
+  if (main.sessionId) for (const r of turnSnapshots(main.sessionId)) records.push({ ...r, seq: seq++ });
   for (const sf of subagentFiles(sessionFile)) {
     const sub = parseTranscript(sf, { sidechain: true });
     for (const r of sub.records) {

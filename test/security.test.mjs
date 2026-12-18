@@ -386,8 +386,11 @@ test('the Codex hook copies only files inside the session\'s working folder', as
     const sid = 'sess-codex-1';
     const evs = eventsFor({ hook_event_name: 'PostToolUse', tool_name: 'apply_patch', tool_use_id: 'exec-1', tool_input: { command: patch }, session_id: sid, cwd: work }, 'ab'.repeat(32));
     assert.equal(evs.length, 3, 'every file is still recorded as a hash');
-    const copies = fs.readdirSync(path.join(versionsDir(), sid));
+    // `paths/` lists the files kept for turn copies (filecopies.mjs); it is not a copy.
+    const copies = fs.readdirSync(path.join(versionsDir(), sid)).filter((n) => n !== 'paths');
     assert.equal(copies.length, 1, 'only the file in the working folder is copied');
+    const listed = fs.readdirSync(path.join(versionsDir(), sid, 'paths')).map((n) => JSON.parse(fs.readFileSync(path.join(versionsDir(), sid, 'paths', n), 'utf8')).abs);
+    assert.deepEqual(listed, [inFile], 'only the file in the working folder is listed for turn copies');
     assert.equal(fs.readFileSync(path.join(versionsDir(), sid, copies[0]), 'utf8'), 'Plan\n');
     // without a working folder nothing is copied
     const none = eventsFor({ hook_event_name: 'PostToolUse', tool_name: 'apply_patch', tool_use_id: 'exec-2', tool_input: { command: patch }, session_id: 'sess-codex-2' }, 'ab'.repeat(32));
