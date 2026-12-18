@@ -6,6 +6,8 @@
 // $DTW_HOME/live/ and hands sending to a detached background process.
 // On Bash (PostToolUse) it records nothing in the chain: it keeps a local snapshot of the text of
 // Office files the command wrote or showed changed (officesnap.mjs).
+// At UserPromptSubmit and Stop it also takes a working-tree checkpoint (checkpoint.mjs): a local
+// copy of each changed file of the git working tree, which never leaves the machine.
 //
 // Rules: print nothing (UserPromptSubmit stdout would reach the model), never block, always exit 0,
 // do nothing at all when the person is not registered or has turned recording off.
@@ -21,6 +23,7 @@ import {
 import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/codex.mjs';
 import { GROK_FILE_TOOLS } from './lib/grok.mjs';
 import { snapshotAfterShell, snapDir } from './lib/officesnap.mjs';
+import { takeCheckpoint, checkpointDir } from './lib/checkpoint.mjs';
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...GROK_FILE_TOOLS]);
 const SENDER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'live-send.mjs');
@@ -147,6 +150,17 @@ export async function handle(raw) {
     try {
       pruneVersions();
       pruneVersions(Date.now(), snapDir());
+      pruneVersions(Date.now(), checkpointDir());
+    } catch {
+      // never fail the session
+    }
+  }
+  // A working-tree checkpoint at each turn boundary (checkpoint.mjs, December 17, 2026): which
+  // files differ from HEAD, and a copy of each that changed, kept on this machine. Taken before
+  // the event is recorded so a prompt's checkpoint is done before the agent can write anything.
+  if (input.hook_event_name === 'UserPromptSubmit' || input.hook_event_name === 'Stop') {
+    try {
+      if (process.env.DTW_CHECKPOINTS !== '0') takeCheckpoint(input);
     } catch {
       // never fail the session
     }

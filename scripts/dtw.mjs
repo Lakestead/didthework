@@ -9,6 +9,8 @@
 //   dtw prepare --pr N|URL | --range BASE..HEAD   a pull request or branch: every commit in it
 //   dtw prepare <app link or id> [--type gdoc|gsheet|gslides|gdrive|m365|slack] --text <export file>
 //                                                 an artifact in an outside app (connector tools)
+//               [--revisions FILE] [--comments FILE]   a Google file's revision and comment lists, as a
+//                                                 connector returned them (read locally, never sent)
 //   dtw finalize <run-id> <scorer-output.json> [--dry-run] [--label TEXT] [--work-kind KIND]
 //                [--replaces ID | --no-replaces] [--model ID]
 //   dtw targets [set <work_kind> <thinking> <doing>]   kept on this machine
@@ -63,17 +65,20 @@ import { setupSteps, helpText, update as updatePlugin, installedVersion, readSta
 import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, officeTextVariants, officeNotes, exportText } from './lib/office.mjs';
+import { parseRevisions, revisionIndex, parseComments, personComments } from './lib/appextras.mjs';
 import { buildEvents, addFinalHandEdits, addReviewEvents, addFinalAppEdit, addNoteEvents, agentStrings, handEdit, renderChunks, writePackage } from './lib/evidence.mjs';
 import { FileTracker, measureFile, addMeasures, verifyVersions } from './lib/measures.mjs';
 import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verifySummary, SUMMARY_LEVEL, LEVEL_NAMES, canon, parseAgentJson } from './lib/verify.mjs';
 import { EDITING_FLOOR, computeScores, scaleMeasures, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
 import { checkLive, LIVE_REASONS } from './lib/livecheck.mjs';
-import { attributeApp, addedTokens } from './lib/appwriting.mjs';
-import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId } from './lib/live.mjs';
+import { attributeSheet } from './lib/sheetwriting.mjs';
+import { attributeApp, addedTokens, typedInTime, wordCount } from './lib/appwriting.mjs';
+import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId, readConfigQuiet } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
 import { pruneVersions } from './lib/codex.mjs';
 import { snapDir, loadSnapshots } from './lib/officesnap.mjs';
+import { checkpointDir, loadCheckpoints, checkpointRecords, handTouches } from './lib/checkpoint.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
 import { agentFile } from './lib/files.mjs';
@@ -97,7 +102,7 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const k = a.slice(2);
       const v = argv[i + 1];
-      if (['label', 'work-kind', 'replaces', 'model', 'max-chars', 'format', 'text', 'type', 'pr', 'range'].includes(k)) {
+      if (['label', 'work-kind', 'replaces', 'model', 'max-chars', 'format', 'text', 'revisions', 'comments', 'type', 'pr', 'range'].includes(k)) {
         flags[k] = v;
         i++;
       } else if (k === 'session' || k === 'folder' || k === 'me') {
@@ -127,6 +132,7 @@ function pruneWork() {
   // The copies of files Codex edited (live/files) go after 90 days (December 7, 2026).
   pruneVersions();
   pruneVersions(Date.now(), snapDir());
+  pruneVersions(Date.now(), checkpointDir());
   const root = path.join(dtwHome(), 'work');
   let names = [];
   try {
@@ -225,6 +231,26 @@ function fileWindows(root, base, files, baseTime, to) {
   return { fileFrom, from: files.length ? Math.min(...fileFrom.values()) : baseTime };
 }
 
+// Working-tree checkpoints for a commit or pull request (checkpoint.mjs). `find` gives the hand
+// changes that make a session count; `merge` adds the checkpoints to the found sessions' records.
+function checkpointsFor(root, files, fileFrom, earliest, to) {
+  const known = new Map();
+  const showFile = (rev, abs) => {
+    if (!known.has(rev)) known.set(rev, G.git(root, ['cat-file', '-e', `${rev}^{commit}`], { allowFail: true }) !== null);
+    return known.get(rev) ? G.showFile(root, rev, abs) : undefined;
+  };
+  const all = loadCheckpoints(root, earliest);
+  const records = (sessions) => checkpointRecords(all, files, { fileFrom, toMs: to, sessions, showFile });
+  return {
+    hand: all.size ? handTouches(records([])) : null,
+    merge(sessions) {
+      if (!all.size) return;
+      const recs = records(sessions);
+      for (const s of sessions) if (recs.has(s.sessionId)) s.records = [...s.records, ...recs.get(s.sessionId)];
+    },
+  };
+}
+
 // Where the evidence starts for a commit or pull request: at the base commit's time, as before,
 // or earlier when a producing session first changed one of the files before that (inside the
 // file's own window), in which case it starts at the person's message that led to that change.
@@ -251,7 +277,7 @@ function evidenceFrom(sessions, baseTime) {
 // person (an applied review suggestion). A co-author line naming an AI tool changes nothing: what
 // the agent wrote is already in the session record.
 const AI_COAUTHOR = /claude|anthropic|copilot|codex|openai|cursor|gemini|grok|devin|aider|\[bot\]/i;
-export function authorship(root, commits, extra = []) {
+export function authorship(root, commits, extra = [], { assume = true } = {}) {
   const mine = new Set([G.configEmail(root), ...extra.map((e) => String(e).toLowerCase())].filter(Boolean));
   const plain = commits.filter((c) => c.parents.length <= 1);
   if (plain.some((c) => !mine.has(c.email) && /users\.noreply\.github\.com$/.test(c.email))) {
@@ -259,7 +285,7 @@ export function authorship(root, commits, extra = []) {
     if (login) for (const c of plain) if (c.email === `${login}@users.noreply.github.com` || c.email.endsWith(`+${login}@users.noreply.github.com`)) mine.add(c.email);
   }
   let assumed = '';
-  if (plain.length && !plain.some((c) => mine.has(c.email))) {
+  if (assume && plain.length && !plain.some((c) => mine.has(c.email))) {
     const n = new Map();
     for (const c of plain) if (!/\[bot\]/i.test(c.name + c.email)) n.set(c.email, (n.get(c.email) || 0) + 1);
     assumed = [...n].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
@@ -280,7 +306,39 @@ export function authorship(root, commits, extra = []) {
   return { mine: [...mine], assumed, others };
 }
 
-export function prepare({ file, commit, app, appType, textFile, pr, range, label, workKind, maxChars, noRelated = false, sessionIds = [], folders = [], withSources = false, me = [], cwd = process.cwd() }) {
+// The export each Google type is stamped from (December 17, 2026): .docx keeps every tab and leaves
+// out headers, footers and comments, as for a Word file.
+const GOOGLE_EXPORT = { gdoc: '.docx', gsheet: '.xlsx', gslides: '.pptx' };
+
+// The names the person goes by on their marks, to recognize their account in a revision list or a
+// comment list.
+function personNames() {
+  const cfg = readConfigQuiet() || {};
+  return [cfg.name].filter(Boolean);
+}
+
+// When each successful connector write or create of the artifact finished (ms).
+function agentWriteTimes(sessions, touches) {
+  const out = [];
+  for (const s of sessions) for (const r of s.records || []) if (r.kind === 'tool_result' && touches.has(r.id) && r.t) out.push(Date.parse(r.t));
+  return out.filter(Number.isFinite);
+}
+
+// May the text added after the agent's last clean read count for the person? Not when it is more
+// than anyone could have typed since that read, or when another account saved the document since.
+// For a sheet measured cell by cell, `lateCells` lists the cells changed since that read.
+function lastReadAddsOk(lastRead, finalText, revisions, now = Date.now(), lateCells = null) {
+  if (!lastRead?.clean || typeof lastRead.text !== 'string') return { ok: true };
+  const words = lateCells
+    ? lateCells.reduce((n, c) => n + Math.max(1, wordCount(c.slice(c.indexOf(': ') + 2))), 0)
+    : addedTokens(lastRead.text, normalizeArtifact(finalText ?? '')).reduce((n, run) => n + wordCount(run), 0);
+  if (!words) return { ok: true };
+  if (!typedInTime(words, now - lastRead.t)) return { ok: false, why: `${words} words appeared in less time than anyone could type them` };
+  if (revisions?.otherBetween(lastRead.t, now)) return { ok: false, why: 'the revision history shows another account saved the document since' };
+  return { ok: true };
+}
+
+export function prepare({ file, commit, app, appType, textFile, revisionsFile = null, commentsFile = null, pr, range, label, workKind, maxChars, noRelated = false, sessionIds = [], folders = [], withSources = false, me = [], cwd = process.cwd() }) {
   pruneWork();
   const runId = newRunId();
   const dir = workDir(runId);
@@ -317,7 +375,19 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       extraHit: (r) => r.kind === 'tool_use' && classify(r, '', ref).role === 'read',
     }));
     const connector = { key: ref.key, id: ref.id, label: `the ${T.label}`, measured: T.measured, touches: found.touches, reads: found.reads, invalidating: found.invalidating };
-    built = buildEvents([...sessions, ...related], new Map(), { kind, cutAfterLastTouch: true, related: relWindow, connector, cutIds: review ? new Set(sessions.flatMap((s) => s.readIds || [])) : null });
+    // One export format per Google type (decided by Karl Wirth, December 17, 2026): the same Doc
+    // exported as plain text and as .docx hashes differently (plain text keeps the footer).
+    const wantExt = GOOGLE_EXPORT[ref.type];
+    if (wantExt && textFile && path.extname(textFile).toLowerCase() !== wantExt) throw new Error(`export the ${T.label} as ${wantExt} (a download through the connector) and pass that file with --text; other formats give a different hash`);
+    // The revision list and the comments, listed by the agent with the person's connector.
+    const names = personNames();
+    let revisions = null;
+    if (revisionsFile) {
+      const rf = path.resolve(cwd, revisionsFile);
+      if (!fs.existsSync(rf)) throw new Error(`no such file: ${rf}`);
+      revisions = revisionIndex(parseRevisions(rf), { agentWriteTimes: agentWriteTimes(sessions, found.touches), names });
+    }
+    built = buildEvents([...sessions, ...related], new Map(), { kind, cutAfterLastTouch: true, related: relWindow, connector, revisions, cutIds: review ? new Set(sessions.flatMap((s) => s.readIds || [])) : null });
     let text;
     let textFrom;
     if (textFile) {
@@ -328,7 +398,8 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     } else if (T.measured && typeof built.trackers.get(ref.key)?.raw === 'string') {
       text = built.trackers.get(ref.key).raw;
       textFrom = 'the last version sent in the record';
-    } else throw new Error(`export the ${T.label}'s current text to a file with the connector (for example a plain-text, .docx, .xlsx or .pptx download) and pass it with --text <file>`);
+    } else if (wantExt) throw new Error(`export the ${T.label} as ${wantExt} with the connector (a download) and pass that file with --text <file>`);
+    else throw new Error(`export the ${T.label}'s current text to a file with the connector (for example a plain-text, .docx, .xlsx or .pptx download) and pass it with --text <file>`);
     if (!normalizeArtifact(text)) throw new Error(`the text in ${textFrom} is empty`);
     if (T.measured) finals = new Map([[ref.key, text]]);
     artifactText = normalizeArtifact(text);
@@ -343,9 +414,31 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       // records at finalize (plugin 0.12.0; older sessions have none, so they stay Self-scored).
       live_tools: [...found.touches.keys()],
     };
-    timelineExtra = { app_text: text, ...(built.app && !review ? { app_trace: built.app } : {}) };
+    // Text added after the agent's last clean read counts for the person unless it appeared faster
+    // than anyone types or another account saved the document since (December 17, 2026).
+    // A Google Sheet the session wrote or read cell by cell: the cells changed since the last read.
+    const bySheet = ref.type === 'gsheet' && built.app && (built.app.writes.length || built.app.cellReads.length) ? attributeSheet({ finalText: text, writes: built.app.writes, reads: built.app.cellReads }) : null;
+    const lastReadOk = built.app ? lastReadAddsOk(built.app.lastRead, text, revisions, Date.now(), bySheet?.late) : true;
+    if (built.app && !lastReadOk.ok) {
+      const lastOwn = [...built.events].reverse().find((e) => !e.related);
+      built.events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'system', kind: 'system', n: built.events.length + 1, text: `Text was added to the ${T.label} after the agent last read it, but ${lastReadOk.why}. It counts for nobody, not as the person's.` });
+    }
+    timelineExtra = { app_text: text, ...(built.app && !review ? { app_trace: { ...built.app, lastReadOk: lastReadOk.ok } } : {}) };
     // Text the person added after the agent's last clean read reaches the scorer too.
-    if (built.app) addFinalAppEdit(built.events, { label: `the ${T.label}`, key: ref.key, lastRead: built.app.lastRead, finalText: text });
+    if (bySheet && lastReadOk.ok && bySheet.late.length) {
+      const lastOwn = [...built.events].reverse().find((e) => !e.related);
+      const shown = bySheet.late.slice(0, 60);
+      const more = bySheet.late.length > shown.length ? `\n[… ${bySheet.late.length - shown.length} more cells not shown …]` : '';
+      built.events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_edit', file: ref.key, final: true, n: built.events.length + 1, text: `[The person changed the ${T.label} [ARTIFACT] by hand, outside the AI, after the agent last read it. "+" lines are the cells as the person left them.]\n${shown.map((c) => `+ ${c}`).join('\n')}${more}`, said: shown.join('\n'), removed: '' });
+    } else if (built.app && lastReadOk.ok && !bySheet) addFinalAppEdit(built.events, { label: `the ${T.label}`, key: ref.key, lastRead: built.app.lastRead, finalText: text });
+    // The person's own comments on the document, listed by the agent (December 17, 2026).
+    if (commentsFile) {
+      const cf = path.resolve(cwd, commentsFile);
+      if (!fs.existsSync(cf)) throw new Error(`no such file: ${cf}`);
+      const mine = personComments(parseComments(cf), [...names, ...(revisions?.personNames || [])]);
+      addNoteEvents(built.events, mine, { label: `the ${T.label}`, key: ref.key, agentText: agentStrings(sessions) });
+    }
+    if (revisions) manifestExtra.revisions = { count: revisions.count, person_known: revisions.known };
     // Comments and speaker notes in an exported .docx or .pptx, as evidence for the scorer only.
     if (textFile && isOfficeFile(textFrom)) {
       try {
@@ -447,8 +540,10 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     const fork = commits[0]?.parents[0] || mb;
     const baseTime = Math.min(G.commitInfo(root, mb).time, G.commitInfo(root, fork).time);
     const { fileFrom, from: earliest } = fileWindows(root, fork, files, baseTime, to);
-    sessions = findCommitSessions(root, files, earliest, to, fileFrom);
+    const cps = checkpointsFor(root, files, fileFrom, earliest, to);
+    sessions = findCommitSessions(root, files, earliest, to, fileFrom, cps.hand);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of this ${pr ? 'pull request' : 'range'} while it was being written`);
+    cps.merge(sessions);
     const from = evidenceFrom(sessions, baseTime);
     const who = authorship(root, commits, me);
     const otherLines = who.others.map((c) => G.commitLines(root, c.sha));
@@ -504,10 +599,19 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     const files = G.changedFiles(root, sha);
     const baseTime = parent ? G.commitInfo(root, parent).time : 0;
     const { fileFrom, from: earliest } = fileWindows(root, parent, files, baseTime, to);
-    sessions = findCommitSessions(root, files, earliest, to, fileFrom);
+    const cps = checkpointsFor(root, files, fileFrom, earliest, to);
+    sessions = findCommitSessions(root, files, earliest, to, fileFrom, cps.hand);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of ${sha.slice(0, 10)} between the previous commit and this one`);
+    cps.merge(sessions);
     const from = evidenceFrom(sessions, baseTime);
-    targets = new Map(files.map((f) => [path.resolve(f), { parentContent: parent ? G.showFile(root, parent, f) : '' }]));
+    // A commit by another author, or with a human co-author who is not the person (an applied
+    // review suggestion), is credited to nobody, as in a pull request (December 17, 2026). Checked
+    // only when the person's address is known; nothing is assumed from a single commit.
+    const one = [G.commitMeta(root, sha)];
+    const who = G.configEmail(root) || me.length ? authorship(root, one, me, { assume: false }) : { mine: [], assumed: '', others: [] };
+    const otherLines = who.others.length ? G.commitLines(root, sha) : null;
+    const otherOf = (f) => otherLines?.get(path.resolve(f)) || otherLines?.get(f) || null;
+    targets = new Map(files.map((f) => [path.resolve(f), { parentContent: parent ? G.showFile(root, parent, f) : '', other: otherOf(f) }]));
     ({ related, window: relWindow } = addRelated(sessions, {
       names: files.flatMap((f) => [path.relative(root, f), f]),
       paths: files.map((f) => path.resolve(f)),
@@ -517,7 +621,7 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     built = buildEvents([...sessions, ...related], targets, { kind, window: { from, to }, fileFrom, related: relWindow });
     artifactText = G.commitPatch(root, sha);
     hashText = artifactText;
-    manifestExtra = { repo: root, sha, parent, subject: info.subject, window: { from, to } };
+    manifestExtra = { repo: root, sha, parent, subject: info.subject, window: { from, to }, ...(who.others.length ? { authors: { mine: who.mine, assumed: '', commits: 1, others: who.others.map((c) => ({ sha: c.sha.slice(0, 10), why: c.why })) } } : {}) };
     timelineExtra = {
       finals: Object.fromEntries(files.map((f) => [path.resolve(f), G.showFile(root, sha, f)])),
       parents: Object.fromEntries([...targets].map(([f, v]) => [f, v.parentContent])),
@@ -714,7 +818,13 @@ export function computeRun(runId, output, opts = {}) {
         ...tr.inserts,
         ...(tr.reads || []),
       ];
-      appWriting = attributeApp({ finalText: normalizeArtifact(text), inserts: tr.inserts, persons: personPool, handAdds: tr.handAdds, lastRead: tr.lastRead, others });
+      // A Google Sheet is measured cell by cell when the session wrote or read its cells
+      // (sheetwriting.mjs, December 17, 2026).
+      if (manifest.app?.type === 'gsheet' && (tr.writes?.length || tr.cellReads?.length)) {
+        // The changed cells' text stays out of the stamp record (the events already show them).
+        const { late, ...bySheet } = attributeSheet({ finalText: text, writes: tr.writes, reads: tr.cellReads, persons: personPool, afterLastReadOk: tr.lastReadOk !== false });
+        appWriting = bySheet;
+      } else appWriting = attributeApp({ finalText: normalizeArtifact(text), inserts: tr.inserts, persons: personPool, handAdds: tr.handAdds, lastRead: tr.lastRead, others, afterLastReadOk: tr.lastReadOk !== false });
       if (appWriting.measured) perFile.push({ file: manifest.app?.key || manifest.file, drafting: appWriting.drafting, editing: { person: 0, ai: 0, unknown: 0 } });
     }
   } else if (manifest.kind === 'doc') {
@@ -835,6 +945,7 @@ export function computeRun(runId, output, opts = {}) {
     verified: v,
     rounds: r,
     unknown: { drafting: sum.drafting.unknown, editing: sum.editing.unknown },
+    checkpoint: perFile.reduce((sum, f) => sum + (f.checkpoint || 0), 0),
     nobody: perFile.reduce((acc, f) => ({ format: acc.format + (f.nobody?.format || 0) + (f.nobody?.['format+other'] || 0), other: acc.other + (f.nobody?.other || 0) }), { format: 0, other: 0 }),
     appWriting,
     versions: fileRecs ? versions : null,
@@ -859,7 +970,7 @@ function report(res, line) {
   if (mf.pr) out.push(`Pull request #${mf.pr.number} ${mf.pr.url} (${mf.pr.head} into ${mf.pr.base})`);
   const aw = res.appWriting;
   const office = mf.source === 'office';
-  if (aw?.measured) out.push(`Writing is measured from ${office ? 'snapshots of the file taken on this machine after each agent command' : "the agent's own edits"}: ${Math.round((100 * aw.traced) / aw.total)}% of the text is traced (person ${aw.drafting.person} chars, AI ${aw.drafting.ai}, unknown ${aw.drafting.unknown}, not sent). ${office ? 'The file is written by scripts' : `Edits in the ${mf.app?.label || 'app'} are made by position`}, so editing is not measured.`);
+  if (aw?.measured) out.push(`Writing is measured from ${office ? 'snapshots of the file taken on this machine after each agent command' : aw.by === 'cell' ? "the cells the agent wrote and read, cell by cell" : "the agent's own edits"}: ${Math.round((100 * aw.traced) / aw.total)}% of the ${aw.by === 'cell' ? 'cell text' : 'text'} is traced (person ${aw.drafting.person} chars, AI ${aw.drafting.ai}, unknown ${aw.drafting.unknown}, not sent). ${office ? 'The file is written by scripts' : `Edits in the ${mf.app?.label || 'app'} are made by position`}, so editing is not measured.`);
   else if (mf.measured === false) out.push(`Writing is n/a because ${mf.review_only ? 'the agent only read or reviewed it, so the text already in it is not traced' : aw ? `${aw.reason}, which is too little to score (never guessed)` : office ? 'the file was written by scripts and no snapshots of it were taken on this machine, so its versions cannot be rebuilt' : `edits in the ${mf.app?.label || 'app'} are made by position, so its versions cannot be rebuilt`}, and drafting and editing are not measured.`);
   out.push(`Thinking ${fmt(s.thinking)}: Direction ${fmt(s.direction)} · Insights ${fmt(s.insights)} · Questions ${fmt(s.questions)}`);
   out.push(`${res.payload.kind === 'commit' ? 'Building' : 'Writing'} ${fmt(s.doing)}: Research ${fmt(s.research)} · Drafting ${fmt(s.drafting)} · Editing ${fmt(s.editing)}`);
@@ -869,7 +980,8 @@ function report(res, line) {
     // Text with no record is credited to nobody (CONTRACT.md); say how much and why, so a low or
     // n/a Building score can be read.
     const u = res.unknown;
-    if (u.drafting > 0) out.push(`No record: ${u.drafting} characters this ${mf.source ? 'pull request' : 'commit'} adds have no agent record (typed before the agent touched the file, or in a file no session wrote). They are credited to nobody, and nothing shows who typed them.`);
+    if (u.drafting > 0) out.push(`No record: ${u.drafting} characters this ${mf.source ? 'pull request' : 'commit'} adds have no agent record (typed before the agent touched the file, or in a file no session wrote, and not seen to change between two turns). They are credited to nobody, and nothing shows who typed them.`);
+    if (res.checkpoint) out.push(`Typed between turns: ${res.checkpoint} characters changed between the agent's stop and your next message, with no agent tool running. They are credited to you from the working-tree checkpoints kept on this machine.`);
     if (res.nobody?.format) out.push(`Formatting: ${res.nobody.format} characters of quote, comma, semicolon and bracket changes made outside the agent are credited to nobody (a formatter or a pre-commit hook makes such changes).`);
     const a = mf.authors;
     if (a?.others?.length) out.push(`Other authors: ${a.others.length} of ${a.commits} commits are credited to nobody (${a.others.slice(0, 6).map((c) => `${c.sha.slice(0, 7)} ${c.why}`).join('; ')}${a.others.length > 6 ? '; …' : ''}).`);
@@ -1711,6 +1823,8 @@ async function main() {
         file: flags.commit || flags.pr || flags.range || app ? null : pos[0],
         app,
         textFile: flags.text,
+        revisionsFile: flags.revisions || null,
+        commentsFile: flags.comments || null,
         pr: flags.pr,
         range: flags.range,
         commit: flags.commit,

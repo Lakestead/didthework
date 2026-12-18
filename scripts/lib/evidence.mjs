@@ -3,13 +3,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { FileTracker, diffLines, splitOutside, tokenize } from './measures.mjs';
+import { FileTracker, diffLines, splitOutside, tokenize, versionRuns } from './measures.mjs';
 import { normalizeArtifact } from './score.mjs';
 import { isFormTool, renderForm, renderAnswers } from './forms.mjs';
 import { getSalt, sessionKey, contentHash } from './live.mjs';
 import { editedPath, wikiReadPath, FILE_TOOLS, isWikiEdit, isWikiRead, shellTouch } from './transcript.mjs';
 import { connectorNote, unwrapResult, resultFailed, sentText } from './connector.mjs';
-import { insertStrings, addedTokens, ownInsert, SHORT_MIN } from './appwriting.mjs';
+import { writeCells, readCells } from './sheetwriting.mjs';
+import { insertStrings, addedTokens, ownInsert, SHORT_MIN, stripComments, looseText, wordChars, wordCount, typedInTime } from './appwriting.mjs';
 
 const ms = (t) => (t ? Date.parse(t) : NaN);
 
@@ -142,6 +143,16 @@ export function finalHandEdit(tr, finalRaw) {
 // message, whose every version is the text the tool sent) a tracker keyed by `key` is fed.
 // Only producing sessions feed the file trackers (Drafting/Editing). Related sessions contribute
 // person messages, AI text, subagent reports and relayed text, for Thinking and rounds.
+// The local file a connector call imports or uploads, if it names one by an absolute path.
+export function importPath(input) {
+  if (!input || typeof input !== 'object') return null;
+  for (const k of ['file_path', 'filePath', 'local_path', 'localPath', 'path', 'source_path', 'sourcePath']) {
+    const v = input[k];
+    if (typeof v === 'string' && path.isAbsolute(v.replace(/^file:\/\//, ''))) return path.resolve(v.replace(/^file:\/\//, ''));
+  }
+  return null;
+}
+
 export function buildEvents(sessions, targets, opts = {}) {
   const kind = opts.kind || 'doc';
   const conn = opts.connector || null;
@@ -180,31 +191,139 @@ export function buildEvents(sessions, targets, opts = {}) {
   const snaps = new Map();
   // For an app whose versions cannot be rebuilt (appwriting.mjs): the text the agent's calls
   // carried in, the text added by hand between reads, and the last read of the artifact itself.
-  const appTrace = conn && !conn.measured ? { inserts: [], handAdds: [], reads: [], last: null } : null;
+  const appTrace = conn && !conn.measured ? { inserts: [], handAdds: [], blocked: [], reads: [], last: null, writes: [], cellReads: [] } : null;
   // The agent's latest read of each member's text, so a whole-document write is credited only with
   // what it added beyond that read (appwriting.mjs ownInsert).
   const latestRead = new Map();
+  // Local files the agent imported into the app (a connector call that names a file_path). Each is
+  // followed through the session like a target, but apart from the artifact's own trackers, so the
+  // imported text keeps the credit it had in the file (December 17, 2026).
+  const srcTrackers = new Map();
+  if (appTrace) {
+    for (const s of sessions) {
+      for (const r of s.records || []) {
+        if (r.kind !== 'tool_use' || !conn.touches.has(r.id)) continue;
+        const fp = importPath(r.input);
+        if (fp && !srcTrackers.has(fp)) srcTrackers.set(fp, new FileTracker(fp, { kind: 'doc' }));
+      }
+    }
+  }
+  const srcOf = (use) => {
+    const p = editedPath(use);
+    return p && srcTrackers.get(path.resolve(p));
+  };
+  const feedSource = (r, use) => {
+    if (!srcTrackers.size || !use) return;
+    const failed = r.isError || /^<tool_use_error>/.test(r.text || '');
+    if (FILE_TOOLS.has(use.name) && use.name !== 'NotebookEdit') {
+      const tr = srcOf(use);
+      if (tr && !failed) tr.aiWrite(use, r.result, ms(r.t) || ms(use.t));
+    } else if (use.name === 'Read' && r.result?.file?.content !== undefined) {
+      const f = r.result.file;
+      const tr = srcTrackers.get(path.resolve(f.filePath || use.input?.file_path || ''));
+      const full = (f.startLine ?? 1) <= 1 && (!f.totalLines || f.numLines >= f.totalLines);
+      if (tr && full) tr.observe(f.content, ms(r.t));
+    } else if (use.name === 'Bash') {
+      for (const [p, tr] of srcTrackers) {
+        const st = shellTouch(use, p);
+        if (st?.write) tr.shellWrite(st.write, ms(r.t) || ms(use.t));
+        else if (st?.maybe) tr.markDirty();
+      }
+    }
+  };
+  // At an import's result: the file's text as it stands, by who wrote it.
+  const importCredit = (use, ev) => {
+    const fp = importPath(use.input);
+    const tr = fp && srcTrackers.get(fp);
+    if (!tr) return;
+    let runs = typeof tr.raw === 'string' ? versionRuns(tr) : [];
+    // A file the session never saw (written before it) is read now if it is still there; who
+    // wrote it is unknown.
+    if (!runs.length && tr.raw === undefined) {
+      try {
+        const now = fs.readFileSync(fp, 'utf8');
+        if (now.trim()) runs = [{ actor: 'unknown', text: now }];
+      } catch {
+        // gone
+      }
+    }
+    const count = { ai: 0, person: 0, unknown: 0 };
+    for (const run of runs) {
+      const w = wordCount(run.text);
+      count[run.actor] = (count[run.actor] || 0) + w;
+      if (run.actor === 'ai') appTrace.inserts.push({ t: ms(use.t), text: run.text });
+      else if (run.actor === 'person') appTrace.handAdds.push(run.text);
+    }
+    if (runs.length) ev.text += ` [imports ${path.basename(fp)}: by the session's record of that file, ${count.person} words the person wrote, ${count.ai} the AI wrote, ${count.unknown} of unknown origin]`;
+    else ev.text += ` [imports ${path.basename(fp)}, whose text the session did not record]`;
+  };
   const connResult = (r, use) => {
     if (!conn || !use) return;
     const inv = conn.invalidating.get(r.id);
     if (inv !== undefined) gen.set(inv, (gen.get(inv) || 0) + 1);
     const member = conn.reads.get(r.id);
     if (member === undefined || resultFailed(r)) return;
-    const text = normalizeArtifact(unwrapResult(r.text));
+    // Comments a read carries (a markdown read lists them, with their authors) are not the
+    // document's text: a collaborator's comment must never look like the person's hand edit
+    // (December 17, 2026).
+    const text = stripComments(normalizeArtifact(unwrapResult(r.text)));
+    const t = ms(r.t);
+    // A sheet read also lists its cells (sheetwriting.mjs measures a Google Sheet cell by cell).
+    const cells = appTrace && member === conn.id ? readCells(r.text, use.input) : null;
+    const cellRead = cells ? { t, cells, box: cells.box || null, blocked: false } : null;
+    if (cellRead) appTrace.cellReads.push(cellRead);
     const k = `${member}\0${use.name}`;
     const prev = snaps.get(k);
     const g = gen.get(member) || 0;
-    snaps.set(k, { text, g });
+    // The last read of this member by any tool: reads by different connectors (markdown in one
+    // session, plain text in another) are compared too, in a loose form (December 17, 2026).
+    const prevAny = lastAny.get(member);
+    snaps.set(k, { text, g, t });
+    lastAny.set(member, { text, g, t, tool: use.name });
     latestRead.set(member, text);
-    if (appTrace && member === conn.id) appTrace.last = { text, g };
+    if (appTrace && member === conn.id) appTrace.last = { text, g, t };
     // What the doc said at each read, so a phrase already in the doc is never taken as dictated.
-    if (appTrace && appTrace.reads[appTrace.reads.length - 1]?.text !== text) appTrace.reads.push({ t: ms(r.t), text });
-    if (!prev || prev.g !== g || prev.text === text) return;
-    if (appTrace) appTrace.handAdds.push(...addedTokens(prev.text, text));
+    if (appTrace && appTrace.reads[appTrace.reads.length - 1]?.text !== text) appTrace.reads.push({ t, text });
     const label = member === conn.id ? conn.label : `${conn.label} it was copied from`;
-    const h = handEdit(label, prev.text, text);
+    let adds;
+    let h;
+    let since;
+    if (prev && prev.g === g && (!prevAny || prevAny.tool === use.name || prevAny.t <= prev.t)) {
+      if (prev.text === text) return;
+      adds = addedTokens(prev.text, text);
+      h = handEdit(label, prev.text, text);
+      since = prev.t;
+    } else if (prevAny && prevAny.g === g && prevAny.tool !== use.name) {
+      const a = looseText(prevAny.text);
+      const b = looseText(text);
+      if (a === b) return;
+      // Formats differ in layout, so only runs with enough new words count.
+      adds = addedTokens(a, b).filter((run) => wordChars(run) >= SHORT_MIN);
+      if (!adds.length) return;
+      h = addedLinesEdit(label, a, b);
+      since = prevAny.t;
+    } else return;
+    // Text that appeared faster than anyone types was not typed by the person: it counts for
+    // nobody, and the scorer is told so (December 17, 2026).
+    const words = adds.reduce((s, run) => s + wordCount(run), 0);
+    if (!typedInTime(words, t - since)) {
+      push({ ...base(r), who: 'system', kind: 'system', text: `${words} words appeared in ${label} between two agent reads ${Math.round((t - since) / 1000)} seconds apart, faster than anyone types. They count for nobody, not as the person's.` });
+      if (appTrace) appTrace.blocked.push(...adds);
+      if (cellRead) cellRead.blocked = true;
+      return;
+    }
+    // A change saved by another account in that window (a collaborator) counts for nobody.
+    if (revisionsBy?.otherBetween(since, t)) {
+      push({ ...base(r), who: 'system', kind: 'system', text: `Text changed in ${label} between two agent reads, and the document's revision history shows another account saved it then. It counts for nobody, not as the person's.` });
+      if (appTrace) appTrace.blocked.push(...adds);
+      if (cellRead) cellRead.blocked = true;
+      return;
+    }
+    if (appTrace) appTrace.handAdds.push(...adds);
     if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: conn.key, ...h });
   };
+  const lastAny = new Map();
+  const revisionsBy = opts.revisions || null;
   // Local snapshots of an Office file (officesnap.mjs), by the tool_use id of the shell command
   // after which each was taken. A snapshot after an agent write adds AI text; one taken with no
   // agent write shows a hand edit since the snapshot before it (a PERSON EDIT).
@@ -298,8 +417,17 @@ export function buildEvents(sessions, targets, opts = {}) {
 
   for (const r of stream) {
     current = r.session;
+    if (r.kind === 'person' && !r.related) for (const tr of srcTrackers.values()) tr.personTurn();
+    if (r.kind === 'snapshot' && srcTrackers.size && typeof r.path === 'string' && srcTrackers.has(path.resolve(r.path))) {
+      try {
+        srcTrackers.get(path.resolve(r.path)).observe(fs.readFileSync(r.backup, 'utf8'), ms(r.t));
+      } catch {
+        // backup gone
+      }
+    }
     if (r.hidden) {
       if (r.kind === 'person') for (const tr of trackers.values()) tr.personTurn();
+      else if (r.kind === 'checkpoint') checkpointAt(r);
       else if (r.kind === 'snapshot' || r.kind === 'tool_use' || r.kind === 'tool_result') trackOnly(r);
       continue;
     }
@@ -319,6 +447,8 @@ export function buildEvents(sessions, targets, opts = {}) {
           // backup file gone
         }
       }
+    } else if (r.kind === 'checkpoint') {
+      checkpointAt(r);
     } else if (r.kind === 'tool_use' && !r.sub && isFormTool(r.name)) {
       const ev = push({ ...base(r), who: 'ai', kind: 'ai_form', text: renderForm(r) });
       pending.set(r.id, { use: r, event: ev, note: '', writes: [], form: true });
@@ -348,12 +478,16 @@ export function buildEvents(sessions, targets, opts = {}) {
       const p = pending.get(r.id);
       connResult(r, p?.use);
       snapAt(r);
+      feedSource(r, p?.use);
       if (!p) continue;
       pending.delete(r.id);
       const { use } = p;
       if (p.conn) {
         if (resultFailed(r)) p.event.text += ' (failed)';
         else if (appTrace) {
+          importCredit(use, p.event);
+          const wc = writeCells(use.input);
+          if (wc.length) appTrace.writes.push({ t: ms(use.t), cells: wc });
           for (const text of insertStrings(use.input)) {
             for (const own of ownInsert(latestRead.get(p.conn.member), text)) appTrace.inserts.push({ t: ms(use.t), text: own });
           }
@@ -408,6 +542,11 @@ export function buildEvents(sessions, targets, opts = {}) {
       push({ ...base(r), who: 'system', kind: 'system', text: 'Context was compacted here (an AI-written summary replaced earlier turns; not shown).' });
     }
   }
+  // A working-tree checkpoint (checkpoint.mjs): the file as it stood at a turn boundary.
+  function checkpointAt(r) {
+    const tr = trackers.get(r.path);
+    if (tr && live(r.path, r)) watch(tr, r, () => tr.observe(r.content, ms(r.t), null, { by: r.by }));
+  }
   function trackOnly(r) {
     if (r.kind === 'snapshot') {
       const fp = path.resolve(r.path);
@@ -426,6 +565,7 @@ export function buildEvents(sessions, targets, opts = {}) {
       const use = hiddenUses.get(r.id);
       connResult(r, use);
       snapAt(r);
+      feedSource(r, use);
       if (use?.name === 'Read' && r.result?.file?.content !== undefined) {
         const f = r.result.file;
         const fp = path.resolve(f.filePath || use.input?.file_path || '');
@@ -441,7 +581,7 @@ export function buildEvents(sessions, targets, opts = {}) {
     for (const r of stream) if (r.kind === 'tool_use' && snapOpt.snaps.has(r.id)) snapAt(r);
     return { events, trackers, app: null, office: officeTrace };
   }
-  const app = appTrace ? { inserts: appTrace.inserts, handAdds: appTrace.handAdds, reads: appTrace.reads, lastRead: appTrace.last ? { text: appTrace.last.text, clean: (gen.get(conn.id) || 0) === appTrace.last.g } : null } : null;
+  const app = appTrace ? { inserts: appTrace.inserts, handAdds: appTrace.handAdds, blocked: appTrace.blocked, reads: appTrace.reads, writes: appTrace.writes, cellReads: appTrace.cellReads, lastRead: appTrace.last ? { text: appTrace.last.text, t: appTrace.last.t, clean: (gen.get(conn.id) || 0) === appTrace.last.g } : null } : null;
   return { events, trackers, app };
 }
 

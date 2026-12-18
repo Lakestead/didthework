@@ -52,6 +52,7 @@ export function commitSetup() {
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo);
   gitc(repo, ['init', '-q', '-b', 'main'], '2026-01-01T00:00:00Z');
+  gitc(repo, ['config', 'user.email', 't@t'], '2026-01-01T00:00:00Z'); // the fixture's commits are the person's own
   fs.writeFileSync(path.join(repo, 'app.js'), 'export const a = 1;\n');
   gitc(repo, ['add', '.'], '2026-01-01T00:00:00Z');
   gitc(repo, ['commit', '-q', '-m', 'base'], '2026-01-01T00:00:00Z');

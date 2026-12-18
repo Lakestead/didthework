@@ -275,7 +275,10 @@ function sortByFirst(list) {
 // fileFrom (December 17, 2026): optional Map of absolute path -> start of that file's own window.
 // A change of a file counts from that file's start, so work done before the newest commit of the
 // base branch still counts after a rebase, a squash or a merge of the base into the branch.
-export function findCommitSessions(repoRoot, files, fromMs, toMs, fileFrom = null) {
+// hand (December 17, 2026): optional Map of session id -> [{t}] hand changes of the files that the
+// session's working-tree checkpoints show (checkpoint.mjs). A session in which the person only
+// typed, and the agent changed none of the files, still counts.
+export function findCommitSessions(repoRoot, files, fromMs, toMs, fileFrom = null, hand = null) {
   const rootReal = realish(repoRoot);
   const inside = (p) => {
     if (!p) return false;
@@ -302,7 +305,8 @@ export function findCommitSessions(repoRoot, files, fromMs, toMs, fileFrom = nul
     };
     const { tool, shell } = producingTouches(s, absList);
     const ok = new Set(absList.flatMap((a) => confirmedShellWrites(s, a, shell.filter((r) => shellTouch(r, a)?.write))));
-    const touches = [...tool, ...shell.filter((r) => ok.has(r))].filter(inWin).sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
+    const typed = (hand?.get(s.sessionId) || []).filter((h) => Date.parse(h.t) <= toMs);
+    const touches = [...[...tool, ...shell.filter((r) => ok.has(r))].filter(inWin), ...typed].sort((x, y) => Date.parse(x.t) - Date.parse(y.t));
     if (touches.length) out.push(summarize(s, touches));
   }
   out.relayPrompts = relayPrompts;

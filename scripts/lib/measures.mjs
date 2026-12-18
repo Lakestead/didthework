@@ -364,7 +364,10 @@ export class FileTracker {
   }
 
   // Content observed from the file itself (Read result, pre-edit originalFile, snapshot, final).
-  observe(rawContent, t, event = null, { final = false } = {}) {
+  // by (working-tree checkpoints, checkpoint.mjs): 'person' when the change is known to have been
+  // made between an agent's Stop and the person's next prompt, so it is the person's even as the
+  // first recorded change of a commit's file; 'unknown' when it is credited to nobody.
+  observe(rawContent, t, event = null, { final = false, by = null } = {}) {
     if (rawContent === undefined) return;
     const n = norm(rawContent ?? '');
     if (this.raw === undefined) {
@@ -374,8 +377,8 @@ export class FileTracker {
     }
     const k = this.raw === null ? null : norm(this.raw);
     if (k !== n) {
-      let actor = this.gapActor();
-      if (this.kind === 'commit' && this.steps.length === 0) actor = 'unknown'; // may predate the window
+      let actor = by === 'unknown' ? 'unknown' : this.gapActor();
+      if (this.kind === 'commit' && this.steps.length === 0 && !(by === 'person' && actor === 'person')) actor = 'unknown'; // may predate the window
       // Blocks nobody typed (a formatter's layout, another author's commit) are split off into a
       // step of their own, credited to nobody; only the rest stays the person's.
       let whole = true;
@@ -395,7 +398,7 @@ export class FileTracker {
           whole = sp.rest > 0;
         }
       }
-      if (whole) this.steps.push({ actor, t, after: n, event, outside: true });
+      if (whole) this.steps.push({ actor, t, after: n, event, outside: true, ...(by === 'person' && actor === 'person' ? { checkpoint: true } : {}) });
     }
     this.raw = rawContent ?? '';
     this.clean();
@@ -533,6 +536,27 @@ export function verifyVersions(tracker, fileRecs) {
   return out;
 }
 
+// The tracker's current version as runs of text by who wrote them: [{actor, text}], actor
+// 'person', 'ai' or 'unknown' (text from before the first recorded change). Used when a local file
+// is imported into an app, so the imported text keeps the credit it had in the file
+// (December 17, 2026).
+export function versionRuns(tracker) {
+  if (!tracker || tracker.baseline === undefined) return [];
+  let cur = splitLines(tracker.baseline).map((text) => mkLine(text, 'unknown', -1));
+  tracker.steps.forEach((st, idx) => {
+    cur = applyChange(cur, st.after, st.actor, idx, null).next;
+  });
+  const runs = [];
+  for (const line of cur) {
+    for (const tk of line.toks) {
+      const lastRun = runs[runs.length - 1];
+      if (lastRun && lastRun.actor === tk.actor) lastRun.text += ' ' + tk.s;
+      else runs.push({ actor: tk.actor, text: tk.s });
+    }
+  }
+  return runs;
+}
+
 // personPool: [{t (ms), text}] person messages, used to credit pasted text.
 // scopeFromParent: for commits, the parent version text; scope = text the commit adds.
 export function measureFile(tracker, finalRaw, personPool, { scopeFromParent } = {}) {
@@ -590,6 +614,7 @@ export function measureFile(tracker, finalRaw, personPool, { scopeFromParent } =
     editing,
     steps: tracker.steps.length,
     outsideSteps: tracker.steps.filter((s) => s.outside).map((s) => ({ actor: s.actor, t: s.t, ...(s.nobody ? { nobody: s.nobody } : {}) })),
+    checkpoint: tracker.steps.reduce((sum, s, idx) => (s.checkpoint ? sum + stepVolumes[idx].person : sum), 0),
     nobody: tracker.steps.reduce((acc, s, idx) => (s.nobody ? { ...acc, [s.nobody]: (acc[s.nobody] || 0) + stepVolumes[idx].unknown } : acc), {}),
     firstVersion: preexisting ? 'pre-existing file' : 'first recorded write',
   };

@@ -116,13 +116,18 @@ export function lastTouchTime(root, rev, absPath) {
 // coauthors: [{name, email}]}. A merge of the base branch into the branch is one of them.
 export function rangeCommits(root, base, head) {
   const list = git(root, ['rev-list', '--reverse', '--first-parent', `${base}..${head}`]).split('\n').filter(Boolean);
-  return list.map((sha) => {
+  return list.map((sha) => commitMeta(root, sha));
+}
+
+// One commit, in the shape rangeCommits gives.
+export function commitMeta(root, sha) {
+  {
     const out = git(root, ['show', '-s', '--format=%ct%x00%an%x00%ae%x00%P%x00%B', sha]);
     const [ct, name, email, parents, ...rest] = out.split('\x00');
     const body = rest.join('\x00');
     const coauthors = [...body.matchAll(/^co-authored-by:\s*(.*?)\s*<([^>]*)>\s*$/gim)].map((m) => ({ name: m[1], email: m[2].toLowerCase() }));
     return { sha, time: Number(ct) * 1000, name, email: String(email).toLowerCase(), parents: parents ? parents.split(' ').filter(Boolean) : [], coauthors };
-  });
+  }
 }
 
 // Lines one commit added and removed, against its first parent, per file: Map of absolute path ->

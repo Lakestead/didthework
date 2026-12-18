@@ -27,9 +27,25 @@ export function snakeName(short) {
     .replace(/[-\s.]+/g, '_')
     .toLowerCase();
 }
-// Tools whose result is the artifact's text (used to see hand edits between two reads).
-const TEXT_READ = /(markdown|content|text|body)/i;
-const NOT_TEXT_READ = /(structure|debug|permission|comment|metadata|download|url|link)/i;
+// Some servers put the product or vendor first (GOOGLEDOCS_GET_DOCUMENT_PLAINTEXT from Composio,
+// docs.getText from Google's Gemini CLI extension, gdrive_read_file, gsheets_read). The verb that
+// follows is what says whether the call reads, so a leading product word is dropped when a verb
+// comes after it (December 17, 2026).
+const PRODUCT_WORD = /^(google_?docs|google_?sheets|google_?slides|google_?drive|googledocs|googlesheets|googleslides|googledrive|gdocs?|gsheets?|gslides?|gdrive|docs|sheets|slides|drive)_/;
+const ANY_VERB = /^(get|read|list|search|find|inspect|debug|export|download|fetch|view|query|check|describe|show|preview|copy|duplicate|open|lookup|retrieve|watch|subscribe|create|update|modify|insert|append|write|replace|delete|batch|set|add|remove|move|rename|trash|share|import|upload|clear|format|manage)(_|$)/;
+export function verbName(short) {
+  const s = snakeName(short);
+  const rest = s.replace(PRODUCT_WORD, '');
+  return rest !== s && ANY_VERB.test(rest) ? rest : s;
+}
+// Tools whose result is the artifact's text (used to see hand edits between two reads): a name
+// that says text (markdown, content, text, body, plaintext), or a plain read of the document, its
+// values or its slides, as Google's own servers name them (read_doc, get_values,
+// read_presentation) and as Sheets and Slides tools do (read_sheet_values, get_presentation),
+// added December 17, 2026.
+const TEXT_READ = /(markdown|content|text|body|plaintext)/;
+const READS_WHOLE = /^(get|read|fetch|export|view|open|retrieve)_(.*_)?(doc|docs|document|values|sheet_values|sheet_data|presentation|slides?|file|page)(_|$)/;
+const NOT_TEXT_READ = /(pdf|structure|debug|permission|comment|metadata|download|url|link|thumbnail|image|info|propert|revision|formula|style|format)/;
 
 export const TYPES = {
   gdoc: { label: 'Google Doc', workKind: 'doc', measured: false, idRe: /^[A-Za-z0-9_-]{25,}$/ },
@@ -100,6 +116,8 @@ export function unwrapResult(text) {
     try {
       const j = JSON.parse(t);
       if (j && typeof j.result === 'string') return j.result;
+      // Others return the document's text in a named field (December 17, 2026).
+      for (const k of ['content', 'text', 'markdown', 'body', 'plainText', 'plaintext']) if (j && typeof j[k] === 'string') return j[k];
     } catch {
       // not JSON
     }
@@ -120,7 +138,7 @@ const channelOf = (input) => input?.channel_id ?? input?.channel ?? input?.chann
 // copy that created `ref`, the source id (`parent`).
 export function classify(use, resultText, ref) {
   if (use?.kind !== 'tool_use' || !isMcpTool(use.name)) return { role: null };
-  const short = snakeName(shortName(use.name));
+  const short = verbName(shortName(use.name));
   const reads = READ_VERB.test(short) && !WRITE_FIRST.test(short);
   const input = use.input || {};
   if (ref.type === 'slack') {
@@ -161,8 +179,11 @@ export function classify(use, resultText, ref) {
 
 // Is this read's result the artifact's text (so two of them can be compared)?
 export function isTextRead(use) {
-  const short = shortName(use?.name);
-  return TEXT_READ.test(short) && !NOT_TEXT_READ.test(short);
+  const full = snakeName(shortName(use?.name));
+  const short = verbName(shortName(use?.name));
+  // gsheets_read: the product word names what is read.
+  const bare = short !== full && /^(get|read|fetch|export|view|open|retrieve)$/.test(short);
+  return (TEXT_READ.test(short) || READS_WHOLE.test(short) || bare) && !NOT_TEXT_READ.test(short);
 }
 
 // The version of a Slack message a call sent (its full text).
