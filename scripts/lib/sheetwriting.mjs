@@ -1,4 +1,10 @@
 // Writing in a Google Sheet, measured cell by cell (decided by Karl Wirth, December 17, 2026).
+// Since plugin 0.26.0 an Excel workbook is measured the same way, both a Microsoft 365 file the
+// agent wrote through a connector (Softeria's update-excel-range and get-excel-range, whose input
+// names the cells by `address` and puts the grid in `body`) and a local .xlsx, whose snapshots
+// (officesnap.mjs) stand in for writes and reads. A write that sends a cell the value it already
+// had (the agent re-sending what it read) leaves that cell's credit as it was, as a
+// whole-document write does in appwriting.mjs.
 //
 // A sheet is cells, not running text, so the five-word runs appwriting.mjs traces find little in
 // it. Instead each cell of the final export is credited by what the session shows about that cell:
@@ -93,13 +99,18 @@ function grid(values) {
   return v.map((r) => (Array.isArray(r) ? r : [r]));
 }
 
-function cellsAt(range, values) {
+// formulas: an optional grid of the same shape (Microsoft Graph's `formulas`); a cell whose
+// formula starts with "=" is given as its formula.
+function cellsAt(range, values, formulas = null) {
   const g = grid(values);
   if (!g) return null;
+  const fg = formulas ? grid(formulas) : null;
   const start = rangeStart(range);
   const cells = [];
   g.forEach((r, i) =>
     r.forEach((v, j) => {
+      const f = fg?.[i]?.[j];
+      if (typeof f === 'string' && f.startsWith('=')) v = f;
       if (v === null || v === undefined) return;
       cells.push({ sheet: start.sheet, ref: refOf(start.col + j, start.row + i), value: String(v) });
     }),
@@ -107,20 +118,45 @@ function cellsAt(range, values) {
   return cells;
 }
 
+// A worksheet named by its Graph id ("{00000000-0001-0000-0000-000000000000}") is not its name.
+const SHEET_ID = /^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f-]{27}\}?$/;
+const SHEET_KEYS = ['sheet', 'sheet_name', 'sheetName', 'worksheet', 'worksheet_name', 'worksheetName', 'worksheet-id', 'worksheetId', 'worksheet_id', 'workbookWorksheet-id', 'workbookWorksheetId'];
+
 // The cells a connector call writes: {range|range_name|a1_notation, values} or a batch of them
 // (data: [{range, values}]). Returns [] when the call names no cells.
-export function writeCells(input) {
+// resultText: the call's result. Microsoft Graph answers a range write with the range, whose
+// `address` names the sheet ("Fees!A1:B2") when the input named it only by id.
+export function writeCells(input, resultText = null) {
   if (!input || typeof input !== 'object') return [];
   const out = [];
   const one = (o) => {
     if (!o || typeof o !== 'object') return;
-    let range = o.range_name ?? o.range ?? o.rangeName ?? o.a1_notation ?? o.a1Notation;
+    let body = o.body;
+    if (typeof body === 'string') {
+      try {
+        body = JSON.parse(body);
+      } catch {
+        body = null;
+      }
+    }
+    const b = body && typeof body === 'object' ? body : {};
+    let range = o.range_name ?? o.range ?? o.rangeName ?? o.a1_notation ?? o.a1Notation ?? o.address ?? b.address;
     // Some servers send the grid as `data` and name the sheet in its own field.
-    const values = o.values ?? o.value_range?.values ?? o.valueRange?.values ?? (Array.isArray(o.data) && Array.isArray(o.data[0]) ? o.data : undefined);
-    const sheet = o.sheet ?? o.sheet_name ?? o.sheetName;
+    const values = o.values ?? b.values ?? o.value_range?.values ?? o.valueRange?.values ?? (Array.isArray(o.data) && Array.isArray(o.data[0]) ? o.data : undefined);
+    const formulas = o.formulas ?? b.formulas ?? null;
+    let sheet = SHEET_KEYS.map((k) => o[k]).find((x) => typeof x === 'string');
+    if (sheet && SHEET_ID.test(sheet)) sheet = undefined;
     if (typeof range === 'string' && typeof sheet === 'string' && !range.includes('!')) range = `'${sheet.replace(/'/g, "''")}'!${range}`;
-    if (range !== undefined && values !== undefined) {
-      const c = cellsAt(range, values);
+    if (typeof range === 'string' && !range.includes('!') && resultText) {
+      try {
+        const addr = JSON.parse(String(resultText))?.address;
+        if (typeof addr === 'string' && addr.includes('!')) range = addr;
+      } catch {
+        // not JSON
+      }
+    }
+    if (range !== undefined && (values !== undefined || formulas)) {
+      const c = cellsAt(range, values ?? formulas, values !== undefined ? formulas : null);
       if (c) out.push(...c);
     }
   };
@@ -147,9 +183,13 @@ export function readCells(text, input = {}) {
     const j = JSON.parse(s);
     const o = j && typeof j === 'object' ? j.result && typeof j.result === 'object' ? j.result : j : null;
     if (o && Array.isArray(o.values)) {
-      const range = o.range ?? input.range_name ?? input.range ?? 'A1';
-      const cells = cellsAt(range, o.values);
-      if (cells) cells.box = rangeBox(range);
+      // Microsoft Graph names the range `address` and gives the formulas beside the values.
+      const range = o.range ?? o.address ?? input.range_name ?? input.range ?? input.address ?? 'A1';
+      const cells = cellsAt(range, o.values, Array.isArray(o.formulas) ? o.formulas : null);
+      if (cells) {
+        cells.box = rangeBox(range);
+        if (Array.isArray(o.formulas)) cells.formulas = true;
+      }
       return cells;
     }
     if (j && typeof j.result === 'string') return readCells(j.result, input);
@@ -226,7 +266,8 @@ function dictatedBy(value, persons, t) {
   return persons.some((p) => (p.t === undefined || !(p.t > t)) && (re.test(p.text) || (n !== null && (p.text.match(/[-+]?\$?\d[\d,]*\.?\d*/g) || []).some((w) => num(w) === n))));
 }
 
-// writes: [{t, cells}], reads: [{t, cells, blocked}] in any order. finalText: the xlsx export text.
+// writes: [{t, cells}], reads: [{t, cells, blocked, formulas, whole}] in any order (formulas: the
+// read shows formula text; whole: it shows every cell, as a local snapshot does). finalText: the xlsx export text.
 // persons: [{t, text}]. afterLastReadOk: false when dtw.mjs found another account's revision (or
 // an implausible typing speed) after the last read.
 export function attributeSheet({ finalText, writes = [], reads = [], persons = [], afterLastReadOk = true }) {
@@ -239,11 +280,14 @@ export function attributeSheet({ finalText, writes = [], reads = [], persons = [
       const k = key(c);
       const was = state.get(k);
       if (st.write) {
+        // A cell sent the value it already had keeps its credit (plugin 0.26.0).
+        if (was && sameValue(was.value, c.value)) continue;
         state.set(k, { who: dictatedBy(c.value, persons, st.t) ? 'person' : 'ai', value: c.value, t: st.t });
         continue;
       }
       if (!was) state.set(k, { who: 'unknown', value: c.value, t: st.t });
-      else if (was.value.startsWith('=')) continue; // a read shows the formula's result
+      // A read shows the formula's result, unless it shows formulas (a snapshot, a Graph read).
+      else if (was.value.startsWith('=') && !st.formulas) continue;
       else if (!sameValue(was.value, c.value)) state.set(k, { who: st.blocked ? 'unknown' : 'person', value: c.value, t: st.t });
     }
   }
@@ -270,7 +314,7 @@ export function attributeSheet({ finalText, writes = [], reads = [], persons = [
         who = afterLastReadOk ? 'person' : 'unknown';
         late.push(`${k}: ${content}`);
       }
-    } else if (inBox(lastBox, sheet, ref)) {
+    } else if (lastRead?.whole || inBox(lastBox, sheet, ref)) {
       who = afterLastReadOk ? 'person' : 'unknown';
       late.push(`${k}: ${content}`);
     }

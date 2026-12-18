@@ -43,9 +43,12 @@ export function verbName(short) {
 // values or its slides, as Google's own servers name them (read_doc, get_values,
 // read_presentation) and as Sheets and Slides tools do (read_sheet_values, get_presentation),
 // added December 17, 2026.
-const TEXT_READ = /(markdown|content|text|body|plaintext)/;
+// A read that returns cell values (a name with range, values or cells: get-excel-range,
+// get-excel-used-range from Softeria's Microsoft 365 server) is a text read too (plugin 0.26.0),
+// so a hand edit in Excel between two reads is seen.
+const TEXT_READ = /(markdown|content|text|body|plaintext|range|values|cells)/;
 const READS_WHOLE = /^(get|read|fetch|export|view|open|retrieve)_(.*_)?(doc|docs|document|values|sheet_values|sheet_data|presentation|slides?|file|page)(_|$)/;
-const NOT_TEXT_READ = /(pdf|structure|debug|permission|comment|metadata|download|url|link|thumbnail|image|info|propert|revision|formula|style|format)/;
+const NOT_TEXT_READ = /(pdf|structure|named|debug|permission|comment|metadata|download|url|link|thumbnail|image|info|propert|revision|formula|style|format)/;
 
 export const TYPES = {
   gdoc: { label: 'Google Doc', workKind: 'doc', measured: false, idRe: /^[A-Za-z0-9_-]{25,}$/ },
@@ -153,7 +156,7 @@ export function classify(use, resultText, ref) {
   if (named) {
     if (reads) return { role: 'read' };
     if (META_NAME.test(short)) return { role: 'meta' };
-    const other = Object.keys(input).filter((k) => !META_KEYS.has(k) && !ID_KEYS.test(k));
+    const other = Object.keys(input).filter((k) => !META_KEYS.has(k) && !ID_KEYS.test(k) && !ID_KEYS.test(snakeName(k)));
     if (!other.length) return { role: 'meta' };
     return { role: 'write' };
   }
@@ -200,7 +203,7 @@ export function connectorNote(use, role, { source = false } = {}) {
   const tool = m ? `${m[2]} (${m[1]})` : use.name;
   const strip = (v) => {
     if (Array.isArray(v)) return v.map(strip);
-    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !ID_KEYS.test(k) && k !== 'user_google_email').map(([k, x]) => [k, strip(x)]));
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).filter(([k]) => !ID_KEYS.test(k) && !ID_KEYS.test(snakeName(k)) && k !== 'user_google_email').map(([k, x]) => [k, strip(x)]));
     return v;
   };
   let detail = JSON.stringify(strip(use.input || {}));

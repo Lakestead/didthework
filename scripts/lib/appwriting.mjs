@@ -202,6 +202,13 @@ export function introducedFacts(persons, others) {
 // afterLastReadOk: false when the text added after the last read cannot be the person's (it
 // appeared faster than anyone types, or another account saved the document since; dtw.mjs
 // lastReadAddsOk).
+// The "## Slide <n>" line office.mjs puts before each slide of a .pptx is layout, so it is
+// credited to nobody (plugin 0.26.0). It is taken out of every text attributeApp compares, as a
+// line and as a run of tokens ("# # Slide 2").
+export function dropSlideHeads(s) {
+  return String(s ?? '').replace(/(^|\s)#\s?#\s+Slide\s+\d+(?=\s|$)/g, '$1');
+}
+
 export function attributeApp({ finalText, inserts = [], persons = [], handAdds = [], lastRead = null, others = [], afterLastReadOk = true }) {
   const finalToks = tokenize(String(finalText || ''));
   const finalLowAll = finalToks.map((x) => x.toLowerCase());

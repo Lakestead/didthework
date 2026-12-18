@@ -8,8 +8,11 @@
 //   as its own paragraphs after the paragraph that holds it. Comments are not part of the text
 //   (docxComments reads them, as evidence for the scorer only).
 // - .xlsx: per sheet, in workbook order, "## Sheet: <name>" and one line per non-empty cell:
-//   "<ref>\t<value>", or "<ref>\t=<formula>\t<value>" when the cell has a formula.
-// - .pptx: per slide, in presentation order, "## Slide <n>" and one line per paragraph.
+//   "<ref>\t<value>", or "<ref>\t=<formula>\t<value>" when the cell has a formula. A cell that
+//   shares a formula with the cell above or beside it (<f t="shared" si="0"/>) gets that formula
+//   rebuilt for its own place (since plugin 0.26.0). Hidden sheets are included.
+// - .pptx: per slide, in presentation order, "## Slide <n>" and one line per paragraph. Hidden
+//   slides are included. Layout, charts, formatting and images are not text and are left out.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -140,7 +143,43 @@ function rels(z, relPath, baseDir) {
   return map;
 }
 
-function xlsxText(z) {
+// A shared formula moved from its anchor cell to another cell, as Excel fills it: every relative
+// row and column moves by the same offset; "$" parts, text in quotes and function names stay.
+function colNum(s) {
+  let n = 0;
+  for (const ch of s.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n;
+}
+function colName(n) {
+  let s = '';
+  for (; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  return s;
+}
+function cellXY(ref) {
+  const m = /^([A-Za-z]{1,3})(\d+)$/.exec(ref || '');
+  return m ? { c: colNum(m[1]), r: Number(m[2]) } : null;
+}
+export function shiftFormula(formula, dr, dc) {
+  return String(formula)
+    .split(/("(?:[^"]|"")*")/)
+    .map((part, i) =>
+      i % 2
+        ? part
+        : part.replace(/(^|[^A-Za-z0-9_.$!])(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/g, (m, pre, ca, col, ra, row) => {
+            const c = ca ? colNum(col) : colNum(col) + dc;
+            const r = ra ? Number(row) : Number(row) + dr;
+            if (c < 1 || r < 1 || colNum(col) > 16384) return m;
+            return `${pre}${ca}${ca ? col.toUpperCase() : colName(c)}${ra}${r}`;
+          })
+        // a sheet-qualified reference (Sheet1!A1) moves too
+        .replace(/(!)(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_(])/g, (m, bang, ca, col, ra, row) => `${bang}${ca}${ca ? col.toUpperCase() : colName(colNum(col) + dc)}${ra}${ra ? Number(row) : Number(row) + dr}`),
+    )
+    .join('');
+}
+
+// rebuild: give cells of a shared formula their own formula (plugin 0.26.0 and later). Without it
+// the .xlsx reads as plugins before 0.26.0 read it, kept so a mark made then still checks.
+function xlsxText(z, { rebuild = true } = {}) {
   const shared = [];
   const sst = z.get('xl/sharedStrings.xml')?.toString('utf8') || '';
   for (const m of sst.matchAll(/<si>([\s\S]*?)<\/si>/g)) {
@@ -156,19 +195,32 @@ function xlsxText(z) {
     const xml = target ? z.get(target)?.toString('utf8') : null;
     out.push(`## Sheet: ${name}`);
     if (!xml) continue;
+    const sharedF = new Map(); // si -> {formula, at}
     for (const c of xml.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const tag = `<c${c[1]}>`;
       const ref = attr(tag, 'r') || '';
       const type = attr(tag, 't');
       const body = c[2] || '';
-      const f = body.match(/<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/);
+      let f = body.match(/<f(?:\s[^>]*)?>([\s\S]*?)<\/f>/);
+      if (rebuild) {
+        const ft = body.match(/<f\b[^>]*?(?:\/>|>)/)?.[0];
+        if (ft && attr(ft, 't') === 'shared' && attr(ft, 'si') !== null) {
+          const si = attr(ft, 'si');
+          if (f && f[1].trim()) sharedF.set(si, { formula: unxml(f[1]), at: cellXY(ref) });
+          else {
+            const base = sharedF.get(si);
+            const here = cellXY(ref);
+            if (base && base.at && here) f = [null, shiftFormula(base.formula, here.r - base.at.r, here.c - base.at.c), true];
+          }
+        }
+      }
       const v = body.match(/<v>([\s\S]*?)<\/v>/);
       let value = v ? unxml(v[1]) : '';
       if (type === 's' && v) value = shared[Number(v[1])] ?? '';
       else if (type === 'inlineStr') value = [...body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((x) => unxml(x[1])).join('');
       else if (type === 'b' && v) value = v[1] === '1' ? 'TRUE' : 'FALSE';
       if (!f && value === '') continue;
-      out.push(f ? `${ref}\t=${unxml(f[1])}\t${value}` : `${ref}\t${value}`);
+      out.push(f ? `${ref}\t=${f[2] ? f[1] : unxml(f[1])}\t${value}` : `${ref}\t${value}`);
     }
   }
   return out.join('\n');
@@ -198,15 +250,67 @@ export function officeText(file) {
   throw new Error(`not an Office file: ${file}`);
 }
 
-// Comments in a .docx and speaker notes in a .pptx (December 17, 2026, Karl Wirth: "evidence for
+// Comments in a .docx, .xlsx or .pptx and speaker notes in a .pptx (December 17, 2026, Karl Wirth: "evidence for
 // the scorer only"). They are never part of the extracted text or the hash. Each is
 // { kind: 'comment' | 'note', text, anchor (the commented words, for a comment), slide (for a
 // note) }. The author and date in the file are not read: anyone can type them.
+// Excel notes and threaded comments (xl/comments*.xml, xl/threadedComments/*) and PowerPoint
+// comments (ppt/comments/*, the older comment*.xml and the newer modernComment_*.xml) were added
+// for plugin 0.26.0. An Excel comment names its cell (`cell`); a threaded comment also has a
+// note copy in xl/comments*.xml for older Excel versions ("[Threaded comment] ..."), which is skipped
+// so each is read once.
 export const NOTE_ANCHOR_MAX = 300;
+const partsIn = (z, re) => [...z.keys()].filter((k) => re.test(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+function xlsxComments(z) {
+  const out = [];
+  const threaded = new Set();
+  for (const k of partsIn(z, /^xl\/threadedComments\/[^/]+\.xml$/)) {
+    const xml = z.get(k).toString('utf8');
+    for (const m of xml.matchAll(/<threadedComment\b([^>]*)>([\s\S]*?)<\/threadedComment>/g)) {
+      const t = m[2].match(/<text(?:\s[^>]*)?>([\s\S]*?)<\/text>/);
+      const text = t ? unxml(t[1]).trim() : '';
+      const ref = attr(`<x${m[1]}>`, 'ref') || '';
+      if (ref) threaded.add(`${k}\0${ref}`);
+      if (text) out.push({ kind: 'comment', text, anchor: '', ...(ref ? { cell: ref } : {}) });
+    }
+  }
+  const anyThreaded = threaded.size > 0;
+  for (const k of partsIn(z, /^xl\/comments[^/]*\.xml$/)) {
+    const xml = z.get(k).toString('utf8');
+    for (const m of xml.matchAll(/<comment\b([^>]*)>([\s\S]*?)<\/comment>/g)) {
+      const text = [...m[2].matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/g)].map((x) => unxml(x[1])).join('').trim();
+      if (!text) continue;
+      if (anyThreaded && /^\[Threaded comment\]/i.test(text)) continue;
+      const ref = attr(`<x${m[1]}>`, 'ref') || '';
+      out.push({ kind: 'comment', text, anchor: '', ...(ref ? { cell: ref } : {}) });
+    }
+  }
+  return out;
+}
+function pptxComments(z) {
+  const out = [];
+  for (const k of partsIn(z, /^ppt\/comments\/[^/]+\.xml$/)) {
+    const xml = z.get(k).toString('utf8');
+    if (/modernComment/i.test(k)) {
+      // <p188:cm> holds <p188:txBody> with DrawingML paragraphs; its replies (<p188:reply>) too.
+      for (const m of xml.matchAll(/<(\w+:)?txBody(?:\s[^>]*)?>([\s\S]*?)<\/(?:\w+:)?txBody>/g)) {
+        const text = paragraphs(m[2], 'a:p', 'a:t').join('\n').trim();
+        if (text) out.push({ kind: 'comment', text, anchor: '' });
+      }
+    } else {
+      for (const m of xml.matchAll(/<p:text(?:\s[^>]*)?>([\s\S]*?)<\/p:text>/g)) {
+        const text = unxml(m[1]).trim();
+        if (text) out.push({ kind: 'comment', text, anchor: '' });
+      }
+    }
+  }
+  return out;
+}
 export function officeNotes(file) {
   const ext = path.extname(file).toLowerCase();
-  if (ext !== '.docx' && ext !== '.pptx') return [];
+  if (!OFFICE_EXT.has(ext)) return [];
   const z = readZip(fs.readFileSync(file));
+  if (ext === '.xlsx') return xlsxComments(z);
   const out = [];
   if (ext === '.docx') {
     const doc = z.get('word/document.xml')?.toString('utf8') || '';
@@ -239,17 +343,20 @@ export function officeNotes(file) {
       const text = paragraphs(xml, 'a:p', 'a:t').filter((l) => l.trim() && !/^\d+$/.test(l.trim())).join('\n').trim();
       if (text) out.push({ kind: 'note', text, slide: n });
     }
+    out.push(...pptxComments(z));
   }
   return out;
 }
 
 // Every text an Office file has been read as, the current extraction first. A re-check of a mark
-// tries them in order, so a mark made before the .docx extraction changed still checks (decided by
-// Karl Wirth, December 17, 2026). Only .docx has an older form.
+// tries them in order, so a mark made before the .docx or .xlsx extraction changed still checks
+// (decided by Karl Wirth, December 17, 2026). .pptx has no older form.
 export function officeTextVariants(file) {
   const ext = path.extname(file).toLowerCase();
+  const z = readZip(fs.readFileSync(file));
+  if (ext === '.xlsx') return [...new Set([xlsxText(z), xlsxText(z, { rebuild: false })])];
   if (ext !== '.docx') return [officeText(file)];
-  const xml = docxXml(readZip(fs.readFileSync(file)));
+  const xml = docxXml(z);
   return [...new Set([docxTextCurrent(xml), docxTextLegacy(xml)])];
 }
 

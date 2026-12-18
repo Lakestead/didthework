@@ -10,6 +10,7 @@ import { getSalt, sessionKey, contentHash } from './live.mjs';
 import { editedPath, wikiReadPath, FILE_TOOLS, isWikiEdit, isWikiRead, shellTouch } from './transcript.mjs';
 import { connectorNote, unwrapResult, resultFailed, sentText } from './connector.mjs';
 import { writeCells, readCells } from './sheetwriting.mjs';
+import { slideMoves, xlsxCells } from './officesnap.mjs';
 import { insertStrings, addedTokens, ownInsert, SHORT_MIN, stripComments, looseText, wordChars, wordCount, typedInTime } from './appwriting.mjs';
 
 const ms = (t) => (t ? Date.parse(t) : NaN);
@@ -266,11 +267,15 @@ export function buildEvents(sessions, targets, opts = {}) {
     // Comments a read carries (a markdown read lists them, with their authors) are not the
     // document's text: a collaborator's comment must never look like the person's hand edit
     // (December 17, 2026).
-    const text = stripComments(normalizeArtifact(unwrapResult(r.text)));
+    let text = stripComments(normalizeArtifact(unwrapResult(r.text)));
     const t = ms(r.t);
-    // A sheet read also lists its cells (sheetwriting.mjs measures a Google Sheet cell by cell).
+    // A sheet read also lists its cells (sheetwriting.mjs measures a Google Sheet or an Excel
+    // workbook cell by cell).
     const cells = appTrace && member === conn.id ? readCells(r.text, use.input) : null;
-    const cellRead = cells ? { t, cells, box: cells.box || null, blocked: false } : null;
+    const cellRead = cells ? { t, cells, box: cells.box || null, blocked: false, ...(cells.formulas ? { formulas: true } : {}) } : null;
+    // A read that came back as JSON (Microsoft Graph) is compared as its cells, one per line, so a
+    // hand edit shows as the cells that changed, never as JSON (plugin 0.26.0).
+    if (cells && /^\s*[[{]/.test(unwrapResult(r.text))) text = cells.map((c) => `${c.sheet ? `${c.sheet}!` : ''}${c.ref}\t${c.value}`).join('\n');
     if (cellRead) appTrace.cellReads.push(cellRead);
     const k = `${member}\0${use.name}`;
     const prev = snaps.get(k);
@@ -328,7 +333,10 @@ export function buildEvents(sessions, targets, opts = {}) {
   // after which each was taken. A snapshot after an agent write adds AI text; one taken with no
   // agent write shows a hand edit since the snapshot before it (a PERSON EDIT).
   const snapOpt = opts.officeSnaps || null;
-  const officeTrace = snapOpt ? { inserts: [], handAdds: [], last: null } : null;
+  const snapExt = snapOpt ? path.extname(snapOpt.path).toLowerCase() : '';
+  // A workbook is measured cell by cell (sheetwriting.mjs): each snapshot is a write or a read of
+  // every cell, formulas as their formula text (plugin 0.26.0).
+  const officeTrace = snapOpt ? { inserts: [], handAdds: [], last: null, ...(snapExt === '.xlsx' ? { byCell: true, writes: [], cellReads: [] } : {}) } : null;
   const snapAt = (r) => {
     const s = snapOpt?.snaps.get(r.id);
     if (!s) return;
@@ -336,13 +344,35 @@ export function buildEvents(sessions, targets, opts = {}) {
     const prev = officeTrace.last;
     const text = normalizeArtifact(s.text);
     officeTrace.last = text;
-    if (s.write) {
-      for (const run of prev === null ? [text] : addedTokens(prev, text)) officeTrace.inserts.push({ t: ms(r.t), text: run });
-    } else if (prev !== null && prev !== text) {
-      officeTrace.handAdds.push(...addedTokens(prev, text));
-      const h = handEdit(snapOpt.path, prev, text);
-      if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: snapOpt.path, ...h });
+    const t = ms(r.t);
+    if (officeTrace.byCell) {
+      const cells = xlsxCells(text);
+      if (s.write) officeTrace.writes.push({ t, cells });
+      officeTrace.cellReads.push({ t, cells, box: null, blocked: false, formulas: true, whole: true });
     }
+    if (s.write) {
+      for (const run of prev === null ? [text] : addedTokens(prev, text)) officeTrace.inserts.push({ t, text: run });
+    } else if (prev !== null && prev !== text) {
+      officeTrace.handAdds.push(...personAdds(snapOpt.path, prev, text, base(r)));
+    }
+  };
+  // The person's change between two versions of an Office file: a PERSON EDIT for the scorer, and
+  // the runs of new text for Writing. Slides the person moved in a .pptx are a PERSON EDIT of their
+  // own, even when no text changed, and moving them adds no text.
+  const personAdds = (file, prev, text, at) => {
+    let before = prev;
+    if (path.extname(file).toLowerCase() === '.pptx') {
+      const mv = slideMoves(prev, text);
+      if (mv.moved) {
+        const said = mv.order.join('\n');
+        push({ ...at, who: 'person', kind: 'person_edit', file, text: `[The person moved slides in ${path.basename(file)} [ARTIFACT] by hand, outside the AI. The slides are now in this order:]\n${said}`, said: '', removed: '', moved: true });
+        before = mv.aligned;
+      }
+    }
+    if (before === text) return [];
+    const h = handEdit(file, before, text);
+    if (h) push({ ...at, who: 'person', kind: 'person_edit', file, ...h });
+    return addedTokens(before, text);
   };
   const shellTargets = (use) => {
     const out = [];
@@ -486,7 +516,7 @@ export function buildEvents(sessions, targets, opts = {}) {
         if (resultFailed(r)) p.event.text += ' (failed)';
         else if (appTrace) {
           importCredit(use, p.event);
-          const wc = writeCells(use.input);
+          const wc = writeCells(use.input, unwrapResult(r.text));
           if (wc.length) appTrace.writes.push({ t: ms(use.t), cells: wc });
           for (const text of insertStrings(use.input)) {
             for (const own of ownInsert(latestRead.get(p.conn.member), text)) appTrace.inserts.push({ t: ms(use.t), text: own });
@@ -579,7 +609,7 @@ export function buildEvents(sessions, targets, opts = {}) {
   if (officeTrace) {
     // Snapshots of commands whose result never arrived (the session ended) still count, in order.
     for (const r of stream) if (r.kind === 'tool_use' && snapOpt.snaps.has(r.id)) snapAt(r);
-    return { events, trackers, app: null, office: officeTrace };
+    return { events, trackers, app: null, office: { ...officeTrace, personAdds } };
   }
   const app = appTrace ? { inserts: appTrace.inserts, handAdds: appTrace.handAdds, blocked: appTrace.blocked, reads: appTrace.reads, writes: appTrace.writes, cellReads: appTrace.cellReads, lastRead: appTrace.last ? { text: appTrace.last.text, t: appTrace.last.t, clean: (gen.get(conn.id) || 0) === appTrace.last.g } : null } : null;
   return { events, trackers, app };
@@ -676,7 +706,8 @@ export function agentStrings(sessions) {
   return out.join('\n').replace(/\\n/g, ' ').replace(/\s+/g, ' ');
 }
 
-// The person's own comments in a Word file and speaker notes in a .pptx, as PERSON COMMENT events
+// The person's own comments in a Word, Excel or PowerPoint file and speaker notes in a .pptx, as
+// PERSON COMMENT events
 // (decided by Karl Wirth, December 17, 2026): a comment or note that no agent tool call carried is
 // taken as the person's and given to the scorer as evidence that they engaged with the passage.
 // It never enters the document text or the hash. notes: officeNotes(file).
@@ -686,7 +717,7 @@ export function addNoteEvents(events, notes, { label, key, agentText = '' }) {
   for (const note of notes) {
     const said = note.text.length > HAND_EDIT_CAP ? note.text.slice(0, HAND_EDIT_CAP) : note.text;
     if (agentText.includes(flat(said))) continue;
-    const where = note.kind === 'note' ? `a speaker note on slide ${note.slide}` : note.anchor ? `a comment on the words "${flat(note.anchor)}"` : 'a comment';
+    const where = note.kind === 'note' ? `a speaker note on slide ${note.slide}` : note.cell ? `a comment on cell ${note.cell}` : note.anchor ? `a comment on the words "${flat(note.anchor)}"` : 'a comment';
     const head = `[The person left ${where} in ${label} [ARTIFACT]. No agent call wrote it. It is not part of the document's text.]`;
     events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_comment', file: key, final: true, n: events.length + 1, text: `${head}\n${said}`, said });
   }

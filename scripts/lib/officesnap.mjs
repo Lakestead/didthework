@@ -176,3 +176,60 @@ export function loadSnapshots(sessionIds, abs) {
   }
   return out;
 }
+
+// ---------- .pptx slide order and .xlsx cells (plugin 0.26.0) ----------
+
+// The slides of a .pptx text (office.mjs: "## Slide <n>" and its paragraphs), as their bodies.
+export function slideBodies(text) {
+  const out = [];
+  for (const line of String(text ?? '').split('\n')) {
+    if (/^## Slide \d+$/.test(line)) out.push([]);
+    else if (out.length) out[out.length - 1].push(line);
+  }
+  return out.map((b) => b.join('\n'));
+}
+const withHeads = (bodies) => bodies.map((b, i) => `## Slide ${i + 1}${b ? `\n${b}` : ''}`).join('\n');
+
+// Did the person move slides between two versions? Slides whose text is the same in both are
+// matched; when they come in another order, the slides were moved. `aligned` is the earlier text
+// with its slides put in the later order, so a diff against it shows only the text that changed:
+// moving a slide adds no text and earns no Writing credit, only a PERSON EDIT for the scorer.
+export function slideMoves(prev, next) {
+  const a = slideBodies(prev);
+  const b = slideBodies(next);
+  if (!a.length || !b.length) return { moved: false, aligned: prev, order: [] };
+  const used = new Set();
+  const matched = []; // index in a for each slide of b, or -1
+  for (const body of b) {
+    const k = a.findIndex((x, i) => !used.has(i) && x === body && body.trim());
+    if (k >= 0) used.add(k);
+    matched.push(k);
+  }
+  const seq = matched.filter((k) => k >= 0);
+  const moved = seq.some((k, i) => i > 0 && k < seq[i - 1]);
+  if (!moved) return { moved: false, aligned: prev, order: [] };
+  // The earlier slides in the later order; slides not matched keep their old place among them.
+  const rest = a.map((x, i) => i).filter((i) => !used.has(i));
+  const bodies = matched.map((k) => (k >= 0 ? a[k] : rest.length ? a[rest.shift()] : ''));
+  for (const i of rest) bodies.push(a[i]);
+  const first = (s) => s.split('\n').find((l) => l.trim()) || '(no text)';
+  return { moved: true, aligned: withHeads(bodies), order: b.map((body, i) => `${i + 1}. ${first(body)}`) };
+}
+
+// The cells of a .xlsx text as sheetwriting.mjs reads them ({sheet, ref, value}, a formula as
+// its formula text), for the snapshots of a local workbook.
+export function xlsxCells(text) {
+  const out = [];
+  let sheet = '';
+  for (const line of String(text ?? '').split('\n')) {
+    const h = /^## Sheet: (.*)$/.exec(line);
+    if (h) {
+      sheet = h[1];
+      continue;
+    }
+    const parts = line.split('\t');
+    if (parts.length < 2 || !/^[A-Z]{1,3}\d+$/.test(parts[0])) continue;
+    out.push({ sheet, ref: parts[0], value: parts.length >= 3 && parts[1].startsWith('=') ? parts[1] : parts.slice(1).join('\t') });
+  }
+  return out;
+}

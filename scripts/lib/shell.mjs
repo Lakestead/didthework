@@ -201,12 +201,15 @@ export function scriptWrites(body) {
     new RegExp(String.raw`(?:^|[^\w.])([A-Za-z_]\w*)\s*\.\s*(write_text|write_bytes)\(`, 'gm'),
     new RegExp(String.raw`shutil\.(?:copy|copy2|copyfile|move)\([^,]+,\s*${arg}`, 'g'),
     // node
-    new RegExp(String.raw`\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\(\s*${arg}`, 'g'),
+    // (an options object as the first argument is pptxgenjs, read below)
+    new RegExp(String.raw`\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\(\s*(?!\{)${arg}`, 'g'),
     // ruby
     new RegExp(String.raw`File\.write\(\s*${arg}`, 'g'),
     new RegExp(String.raw`File\.open\(\s*${arg}\s*,\s*['"]([wa]\+?)['"]`, 'g'),
     // python-docx, openpyxl, python-pptx and similar: <object>.save('<file>') (December 17, 2026)
     new RegExp(String.raw`\.save\(\s*(?:filename\s*=\s*)?${arg}`, 'g'),
+    // pptxgenjs: pres.writeFile({ fileName: '<file>' }) (plugin 0.26.0)
+    new RegExp(String.raw`\.writeFile\(\s*\{[^}]*?\bfileName\s*:\s*${arg}`, 'g'),
   ];
   const paths = [];
   let unresolved = 0;

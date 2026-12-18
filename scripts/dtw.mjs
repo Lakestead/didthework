@@ -66,13 +66,13 @@ import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessi
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, officeTextVariants, officeNotes, exportText } from './lib/office.mjs';
 import { parseRevisions, revisionIndex, parseComments, personComments } from './lib/appextras.mjs';
-import { buildEvents, addFinalHandEdits, addReviewEvents, addFinalAppEdit, addNoteEvents, agentStrings, handEdit, renderChunks, writePackage } from './lib/evidence.mjs';
+import { buildEvents, addFinalHandEdits, addReviewEvents, addFinalAppEdit, addNoteEvents, agentStrings, renderChunks, writePackage } from './lib/evidence.mjs';
 import { FileTracker, measureFile, addMeasures, verifyVersions } from './lib/measures.mjs';
 import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verifySummary, SUMMARY_LEVEL, LEVEL_NAMES, canon, parseAgentJson } from './lib/verify.mjs';
 import { EDITING_FLOOR, computeScores, scaleMeasures, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
 import { checkLive, LIVE_REASONS } from './lib/livecheck.mjs';
 import { attributeSheet } from './lib/sheetwriting.mjs';
-import { attributeApp, addedTokens, typedInTime, wordCount } from './lib/appwriting.mjs';
+import { attributeApp, addedTokens, typedInTime, wordCount, dropSlideHeads } from './lib/appwriting.mjs';
 import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId, readConfigQuiet } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
@@ -417,13 +417,15 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     // Text added after the agent's last clean read counts for the person unless it appeared faster
     // than anyone types or another account saved the document since (December 17, 2026).
     // A Google Sheet the session wrote or read cell by cell: the cells changed since the last read.
-    const bySheet = ref.type === 'gsheet' && built.app && (built.app.writes.length || built.app.cellReads.length) ? attributeSheet({ finalText: text, writes: built.app.writes, reads: built.app.cellReads }) : null;
+    // An Excel workbook exported from Microsoft 365 is measured the same way (plugin 0.26.0).
+    const byCell = ref.type === 'gsheet' || path.extname(textFrom).toLowerCase() === '.xlsx';
+    const bySheet = byCell && built.app && (built.app.writes.length || built.app.cellReads.length) ? attributeSheet({ finalText: text, writes: built.app.writes, reads: built.app.cellReads }) : null;
     const lastReadOk = built.app ? lastReadAddsOk(built.app.lastRead, text, revisions, Date.now(), bySheet?.late) : true;
     if (built.app && !lastReadOk.ok) {
       const lastOwn = [...built.events].reverse().find((e) => !e.related);
       built.events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'system', kind: 'system', n: built.events.length + 1, text: `Text was added to the ${T.label} after the agent last read it, but ${lastReadOk.why}. It counts for nobody, not as the person's.` });
     }
-    timelineExtra = { app_text: text, ...(built.app && !review ? { app_trace: { ...built.app, lastReadOk: lastReadOk.ok } } : {}) };
+    timelineExtra = { app_text: text, ...(built.app && !review ? { app_trace: { ...built.app, lastReadOk: lastReadOk.ok, ...(byCell ? { byCell: true } : {}) } } : {}) };
     // Text the person added after the agent's last clean read reaches the scorer too.
     if (bySheet && lastReadOk.ok && bySheet.late.length) {
       const lastOwn = [...built.events].reverse().find((e) => !e.related);
@@ -483,14 +485,13 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
       // Text in the file now beyond the last snapshot was added by hand after it.
       const last = built.office.last;
       if (last !== null && last !== artifactText) {
-        built.office.handAdds.push(...addedTokens(last, artifactText));
-        const h = handEdit(abs, last, artifactText);
         const lastOwn = [...built.events].reverse().find((e) => !e.related);
-        if (h) built.events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_edit', file: abs, final: true, n: built.events.length + 1, ...h });
+        built.office.handAdds.push(...built.office.personAdds(abs, last, artifactText, { t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, final: true }));
       }
       // Writing is measured from the snapshots only when the agent wrote the file; a file it only
-      // read keeps Writing n/a, with the text already in it unknown.
-      if (!review && built.office.inserts.length) officeTrace = { inserts: built.office.inserts, handAdds: built.office.handAdds, reads: [], lastRead: null };
+      // read keeps Writing n/a, with the text already in it unknown. A workbook is measured cell
+      // by cell (plugin 0.26.0).
+      if (!review && built.office.inserts.length) officeTrace = { inserts: built.office.inserts, handAdds: built.office.handAdds, reads: [], lastRead: null, ...(built.office.byCell ? { byCell: true, writes: built.office.writes, cellReads: built.office.cellReads } : {}) };
     }
     // The person's own comments and speaker notes, as evidence for the scorer only.
     if (office) {
@@ -820,10 +821,23 @@ export function computeRun(runId, output, opts = {}) {
       ];
       // A Google Sheet is measured cell by cell when the session wrote or read its cells
       // (sheetwriting.mjs, December 17, 2026).
-      if (manifest.app?.type === 'gsheet' && (tr.writes?.length || tr.cellReads?.length)) {
+      // An Excel workbook too, from Microsoft 365 or local snapshots (plugin 0.26.0).
+      if ((tr.byCell || manifest.app?.type === 'gsheet') && (tr.writes?.length || tr.cellReads?.length)) {
         // The changed cells' text stays out of the stamp record (the events already show them).
         const { late, ...bySheet } = attributeSheet({ finalText: text, writes: tr.writes, reads: tr.cellReads, persons: personPool, afterLastReadOk: tr.lastReadOk !== false });
         appWriting = bySheet;
+      } else if (path.extname(String(manifest.text_from || manifest.file || '')).toLowerCase() === '.pptx') {
+        // A deck: the slide headings office.mjs adds are layout and count for nobody (plugin 0.26.0).
+        const d = dropSlideHeads;
+        appWriting = attributeApp({
+          finalText: d(normalizeArtifact(text)),
+          inserts: tr.inserts.map((x) => ({ ...x, text: d(x.text) })),
+          persons: personPool,
+          handAdds: tr.handAdds.map(d),
+          lastRead: tr.lastRead ? { ...tr.lastRead, text: d(tr.lastRead.text) } : null,
+          others: others.map((x) => ({ ...x, text: d(x.text) })),
+          afterLastReadOk: tr.lastReadOk !== false,
+        });
       } else appWriting = attributeApp({ finalText: normalizeArtifact(text), inserts: tr.inserts, persons: personPool, handAdds: tr.handAdds, lastRead: tr.lastRead, others, afterLastReadOk: tr.lastReadOk !== false });
       if (appWriting.measured) perFile.push({ file: manifest.app?.key || manifest.file, drafting: appWriting.drafting, editing: { person: 0, ai: 0, unknown: 0 } });
     }
