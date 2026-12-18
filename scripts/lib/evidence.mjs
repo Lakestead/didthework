@@ -3,13 +3,13 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { FileTracker, diffLines } from './measures.mjs';
+import { FileTracker, diffLines, splitOutside, tokenize } from './measures.mjs';
 import { normalizeArtifact } from './score.mjs';
 import { isFormTool, renderForm, renderAnswers } from './forms.mjs';
 import { getSalt, sessionKey, contentHash } from './live.mjs';
 import { editedPath, wikiReadPath, FILE_TOOLS, isWikiEdit, isWikiRead, shellTouch } from './transcript.mjs';
 import { connectorNote, unwrapResult, resultFailed, sentText } from './connector.mjs';
-import { insertStrings, addedTokens } from './appwriting.mjs';
+import { insertStrings, addedTokens, ownInsert, SHORT_MIN } from './appwriting.mjs';
 
 const ms = (t) => (t ? Date.parse(t) : NaN);
 
@@ -116,7 +116,15 @@ export function handEdit(file, beforeNorm, afterNorm) {
 export function finalHandEdit(tr, finalRaw) {
   if (typeof tr.raw !== 'string' || tr.dirty || tr.lostReason === 'shell') return null;
   if (tr.kind === 'commit' && tr.steps.length === 0) return null;
-  return handEdit(tr.path, normalizeArtifact(tr.raw), normalizeArtifact(finalRaw ?? ''));
+  // Blocks nobody typed (formatting, another author's commit) are not the person's hand edit.
+  let before = normalizeArtifact(tr.raw);
+  const after = normalizeArtifact(finalRaw ?? '');
+  if (tr.nobody && before !== after) {
+    const sp = splitOutside(before, after, (rem, add) => !!tr.nobody(rem, add), (rem, add) => tr.partial(rem, add)?.lines);
+    if (sp.hit && !sp.rest) return null;
+    if (sp.hit) before = sp.mid;
+  }
+  return handEdit(tr.path, before, after);
 }
 
 // sessions: loaded sessions (see sessions.mjs), each with role 'producing' or 'related'.
@@ -126,6 +134,8 @@ export function finalHandEdit(tr, finalRaw) {
 // of the artifact; opts.related: {from, to} (ms) window for related sessions' records.
 // opts.extraTouches: Map tool_use id -> target path, shell commands known to write the artifact
 // (Office files written by scripts).
+// opts.cutIds: Set of tool_use ids that also end a producing session's evidence for the cut, for
+// an artifact the agent only read or reviewed (its reads stand in for the last change).
 // opts.connector: an artifact in an outside app (sessions.mjs findConnectorSessions): {key, label,
 // measured, touches, reads, invalidating}. Its writes become AI EDIT events; two reads of its text
 // with no change by any agent between them that differ are a PERSON EDIT; when `measured` (a Slack
@@ -152,13 +162,17 @@ export function buildEvents(sessions, targets, opts = {}) {
     return keys.get(si);
   };
   const mac = salt ? (raw) => contentHash(keyOf(current), raw) : null;
-  for (const [p, info] of targets) trackers.set(p, new FileTracker(p, { kind, parentContent: info?.parentContent, mac }));
+  for (const [p, info] of targets) trackers.set(p, new FileTracker(p, { kind, parentContent: info?.parentContent, mac, other: info?.other }));
   if (conn?.measured) trackers.set(conn.key, new FileTracker(conn.key, { kind }));
+  // opts.fileFrom: Map absPath -> start (ms) of that file's own window (commits and pull requests).
+  // A record earlier than its file's start is not about this change and never feeds its tracker.
+  const fileFrom = opts.fileFrom || null;
+  const live = (p, r) => !fileFrom || !(ms(r.t) < fileFrom.get(p));
   const touchesTarget = (use) => {
     if (conn && use.kind === 'tool_use' && conn.touches.has(use.id)) return conn.key;
     if (extra && use.kind === 'tool_use' && extra.has(use.id)) return extra.get(use.id);
     const p = editedPath(use);
-    return p && targets.has(path.resolve(p)) ? path.resolve(p) : null;
+    return p && targets.has(path.resolve(p)) && live(path.resolve(p), use) ? path.resolve(p) : null;
   };
   // Hand edits in an outside app: the last text read per (member, tool), and how many calls that
   // may change the member had run by then.
@@ -167,6 +181,9 @@ export function buildEvents(sessions, targets, opts = {}) {
   // For an app whose versions cannot be rebuilt (appwriting.mjs): the text the agent's calls
   // carried in, the text added by hand between reads, and the last read of the artifact itself.
   const appTrace = conn && !conn.measured ? { inserts: [], handAdds: [], reads: [], last: null } : null;
+  // The agent's latest read of each member's text, so a whole-document write is credited only with
+  // what it added beyond that read (appwriting.mjs ownInsert).
+  const latestRead = new Map();
   const connResult = (r, use) => {
     if (!conn || !use) return;
     const inv = conn.invalidating.get(r.id);
@@ -178,6 +195,7 @@ export function buildEvents(sessions, targets, opts = {}) {
     const prev = snaps.get(k);
     const g = gen.get(member) || 0;
     snaps.set(k, { text, g });
+    latestRead.set(member, text);
     if (appTrace && member === conn.id) appTrace.last = { text, g };
     // What the doc said at each read, so a phrase already in the doc is never taken as dictated.
     if (appTrace && appTrace.reads[appTrace.reads.length - 1]?.text !== text) appTrace.reads.push({ t: ms(r.t), text });
@@ -187,10 +205,30 @@ export function buildEvents(sessions, targets, opts = {}) {
     const h = handEdit(label, prev.text, text);
     if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: conn.key, ...h });
   };
+  // Local snapshots of an Office file (officesnap.mjs), by the tool_use id of the shell command
+  // after which each was taken. A snapshot after an agent write adds AI text; one taken with no
+  // agent write shows a hand edit since the snapshot before it (a PERSON EDIT).
+  const snapOpt = opts.officeSnaps || null;
+  const officeTrace = snapOpt ? { inserts: [], handAdds: [], last: null } : null;
+  const snapAt = (r) => {
+    const s = snapOpt?.snaps.get(r.id);
+    if (!s) return;
+    snapOpt.snaps.delete(r.id);
+    const prev = officeTrace.last;
+    const text = normalizeArtifact(s.text);
+    officeTrace.last = text;
+    if (s.write) {
+      for (const run of prev === null ? [text] : addedTokens(prev, text)) officeTrace.inserts.push({ t: ms(r.t), text: run });
+    } else if (prev !== null && prev !== text) {
+      officeTrace.handAdds.push(...addedTokens(prev, text));
+      const h = handEdit(snapOpt.path, prev, text);
+      if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: snapOpt.path, ...h });
+    }
+  };
   const shellTargets = (use) => {
     const out = [];
     for (const p of targets.keys()) {
-      const st = shellTouch(use, p);
+      const st = live(p, use) ? shellTouch(use, p) : null;
       if (st) out.push({ path: p, ...st });
     }
     return out;
@@ -216,7 +254,7 @@ export function buildEvents(sessions, targets, opts = {}) {
       let lastIdx = -1;
       let lastId = null;
       recs.forEach((r, i) => {
-        if (touchesTarget(r) || shellTargets(r).some((x) => x.write)) {
+        if (touchesTarget(r) || shellTargets(r).some((x) => x.write) || (r.kind === 'tool_use' && opts.cutIds?.has(r.id))) {
           lastIdx = i;
           lastId = r.id;
         }
@@ -248,10 +286,14 @@ export function buildEvents(sessions, targets, opts = {}) {
     const k = tr.steps.length;
     const prev = tr.raw;
     fn();
-    const st = tr.steps[k];
-    if (!st || !st.outside || st.actor !== 'person' || typeof prev !== 'string') return;
-    const h = handEdit(tr.path, normalizeArtifact(prev), st.after);
-    if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: tr.path, ...h });
+    if (typeof prev !== 'string') return;
+    // The change may come as two steps: the blocks nobody typed first, then the person's.
+    for (let i = k; i < tr.steps.length; i++) {
+      const st = tr.steps[i];
+      if (!st.outside || st.actor !== 'person') continue;
+      const h = handEdit(tr.path, i > k ? tr.steps[i - 1].after : normalizeArtifact(prev), st.after);
+      if (h) push({ ...base(r), who: 'person', kind: 'person_edit', file: tr.path, ...h });
+    }
   };
 
   for (const r of stream) {
@@ -269,7 +311,7 @@ export function buildEvents(sessions, targets, opts = {}) {
       else push({ ...base(r), who: 'ai', kind: 'ai_text', text: r.text, model: r.model });
     } else if (r.kind === 'snapshot') {
       const fp = path.resolve(r.path);
-      if (trackers.has(fp)) {
+      if (trackers.has(fp) && live(fp, r)) {
         try {
           const content = fs.readFileSync(r.backup, 'utf8');
           watch(trackers.get(fp), r, () => trackers.get(fp).observe(content, ms(r.t)));
@@ -294,7 +336,7 @@ export function buildEvents(sessions, targets, opts = {}) {
       let note = (r.sub ? '(subagent) ' : '') + toolNote(r, null, targets);
       if (writes.length) note += ` [writes ARTIFACT ${writes.map((x) => path.basename(x.path)).join(', ')}]`;
       else if (extra?.has(r.id)) note += ` [writes ARTIFACT ${path.basename(extra.get(r.id))}]`;
-      else if (maybes.length) note += ` [may change ARTIFACT ${maybes.map((x) => path.basename(x.path)).join(', ')}]`;
+      else if (maybes.length) note += maybes.every((x) => x.broad) ? ' [may change ARTIFACT files: it can rewrite files in the working tree]' : ` [may change ARTIFACT ${maybes.map((x) => path.basename(x.path)).join(', ')}]`;
       let ev;
       if (target) ev = push({ ...base(r), who: 'ai', kind: 'ai_edit', text: note, file: target });
       else if (last && last.kind === 'ai_tools' && last.session === r.session) {
@@ -305,12 +347,17 @@ export function buildEvents(sessions, targets, opts = {}) {
     } else if (r.kind === 'tool_result') {
       const p = pending.get(r.id);
       connResult(r, p?.use);
+      snapAt(r);
       if (!p) continue;
       pending.delete(r.id);
       const { use } = p;
       if (p.conn) {
         if (resultFailed(r)) p.event.text += ' (failed)';
-        else if (appTrace) for (const text of insertStrings(use.input)) appTrace.inserts.push({ t: ms(use.t), text });
+        else if (appTrace) {
+          for (const text of insertStrings(use.input)) {
+            for (const own of ownInsert(latestRead.get(p.conn.member), text)) appTrace.inserts.push({ t: ms(use.t), text: own });
+          }
+        }
         else if (conn.measured && trackers.has(conn.key)) {
           const text = sentText(use);
           const tr = trackers.get(conn.key);
@@ -349,7 +396,7 @@ export function buildEvents(sessions, targets, opts = {}) {
         const f = r.result.file;
         const fp = path.resolve(f.filePath || use.input?.file_path || '');
         const full = (f.startLine ?? 1) <= 1 && (!f.totalLines || f.numLines >= f.totalLines);
-        if (trackers.has(fp) && full) watch(trackers.get(fp), r, () => trackers.get(fp).observe(f.content, ms(r.t), p.event.n));
+        if (trackers.has(fp) && full && live(fp, r)) watch(trackers.get(fp), r, () => trackers.get(fp).observe(f.content, ms(r.t), p.event.n));
       } else if ((use.name === 'Agent' || use.name === 'Task') && !use.sub && r.text && r.text.trim()) {
         push({ ...base(r), who: 'ai', kind: 'subagent_report', text: r.text.trim() });
       }
@@ -364,7 +411,7 @@ export function buildEvents(sessions, targets, opts = {}) {
   function trackOnly(r) {
     if (r.kind === 'snapshot') {
       const fp = path.resolve(r.path);
-      if (trackers.has(fp)) {
+      if (trackers.has(fp) && live(fp, r)) {
         try {
           const content = fs.readFileSync(r.backup, 'utf8');
           watch(trackers.get(fp), r, () => trackers.get(fp).observe(content, ms(r.t)));
@@ -378,16 +425,22 @@ export function buildEvents(sessions, targets, opts = {}) {
     } else if (r.kind === 'tool_result') {
       const use = hiddenUses.get(r.id);
       connResult(r, use);
+      snapAt(r);
       if (use?.name === 'Read' && r.result?.file?.content !== undefined) {
         const f = r.result.file;
         const fp = path.resolve(f.filePath || use.input?.file_path || '');
         const full = (f.startLine ?? 1) <= 1 && (!f.totalLines || f.numLines >= f.totalLines);
-        if (trackers.has(fp) && full) watch(trackers.get(fp), r, () => trackers.get(fp).observe(f.content, ms(r.t)));
+        if (trackers.has(fp) && full && live(fp, r)) watch(trackers.get(fp), r, () => trackers.get(fp).observe(f.content, ms(r.t)));
       }
     }
   }
   // Pending shell writes whose result never arrived (session ended) still count.
   for (const p of pending.values()) for (const w of p.writes || []) trackers.get(w.path).shellWrite(w.write, ms(p.use.t), p.event.n);
+  if (officeTrace) {
+    // Snapshots of commands whose result never arrived (the session ended) still count, in order.
+    for (const r of stream) if (r.kind === 'tool_use' && snapOpt.snaps.has(r.id)) snapAt(r);
+    return { events, trackers, app: null, office: officeTrace };
+  }
   const app = appTrace ? { inserts: appTrace.inserts, handAdds: appTrace.handAdds, reads: appTrace.reads, lastRead: appTrace.last ? { text: appTrace.last.text, clean: (gen.get(conn.id) || 0) === appTrace.last.g } : null } : null;
   return { events, trackers, app };
 }
@@ -407,12 +460,107 @@ export function addFinalHandEdits(events, trackers, finals) {
   return events;
 }
 
+// The person's own review comments on a pull request, as events the scorer can read (December 17,
+// 2026, Karl Wirth: they count as Understanding evidence, and a stamp that relies on one is
+// Self-scored, because the live record does not cover them). `said` holds only the person's words;
+// the lines of the diff the comment is about are shown as context and are never quotable.
+export function addReviewEvents(events, texts) {
+  for (const c of [...texts].sort((a, b) => String(a.t).localeCompare(String(b.t)))) {
+    const said = String(c.body).trim();
+    const ctx = String(c.hunk || '').split('\n').slice(-6).join('\n');
+    const head = c.path
+      ? `[The person wrote this review comment on the pull request, on ${c.path}${c.line ? ` line ${c.line}` : ''}. The lines it is about come first, then the comment.]\n${ctx}\n[Comment:]`
+      : '[The person wrote this as the summary of a review on the pull request.]';
+    events.push({ t: c.t || null, session: 1, who: 'person', kind: 'person_review', n: events.length + 1, text: `${head}\n${said}`, said });
+  }
+  return events;
+}
+
+// The lines of `after` that hold words the person added beyond `before`, as a PERSON EDIT the
+// scorer can read. Used where the two texts come from different tools (the agent's last read of an
+// outside app and the export at stamp time), whose layout differs: a line is shown only when it
+// holds at least SHORT_MIN characters of new words, so a heading mark or a bullet that one format
+// has and the other lacks is never shown as an edit. Null when nothing was added.
+export function addedLinesEdit(label, before, after) {
+  const bt = tokenize(String(before || ''));
+  const lines = String(after || '').split('\n');
+  const flat = [];
+  const lineOf = [];
+  lines.forEach((l, i) => {
+    for (const tok of tokenize(l)) {
+      flat.push(tok);
+      lineOf.push(i);
+    }
+  });
+  const { pairs } = diffLines(bt, flat);
+  const kept = new Set(pairs.map((p) => p[1]));
+  const added = new Array(lines.length).fill(0);
+  flat.forEach((tok, j) => {
+    if (!kept.has(j) && /[\p{L}\p{N}]/u.test(tok)) added[lineOf[j]] += tok.length;
+  });
+  const shown = lines.filter((l, i) => added[i] >= SHORT_MIN && l.trim());
+  if (!shown.length) return null;
+  let body = shown.map((l) => `+ ${l}`).join('\n');
+  let said = shown.join('\n');
+  if (body.length > HAND_EDIT_CAP) {
+    body = body.slice(0, HAND_EDIT_CAP) + `\n[… ${body.length - HAND_EDIT_CAP} more chars of this hand edit not shown …]`;
+    said = said.slice(0, HAND_EDIT_CAP);
+  }
+  const head = `[The person changed ${label} [ARTIFACT] by hand, outside the AI, after the agent last read it. "+" lines hold what the person added.]`;
+  return { text: `${head}\n${body}`, said, removed: '' };
+}
+
+// A hand edit made after the agent's last clean read of an artifact in an outside app (December
+// 17, 2026): the text added since then counted for the person in Drafting, and now also reaches
+// the scorer as a PERSON EDIT, so it can support Thinking and Understanding.
+export function addFinalAppEdit(events, { label, key, lastRead, finalText }) {
+  if (!lastRead?.clean || typeof lastRead.text !== 'string') return events;
+  const h = addedLinesEdit(label, lastRead.text, normalizeArtifact(finalText ?? ''));
+  if (!h) return events;
+  const lastOwn = [...events].reverse().find((e) => !e.related);
+  events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_edit', file: key, final: true, n: events.length + 1, ...h });
+  return events;
+}
+
+// Every string the agents put into a tool call in these sessions (shell commands, scripts they
+// wrote, connector inputs), whitespace collapsed. A comment found in one of them was written by an
+// agent, not by the person.
+export function agentStrings(sessions) {
+  const out = [];
+  const walk = (v) => {
+    if (typeof v === 'string') out.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+  };
+  for (const s of sessions) for (const r of s.records || []) if (r.kind === 'tool_use') walk(r.input);
+  return out.join('\n').replace(/\\n/g, ' ').replace(/\s+/g, ' ');
+}
+
+// The person's own comments in a Word file and speaker notes in a .pptx, as PERSON COMMENT events
+// (decided by Karl Wirth, December 17, 2026): a comment or note that no agent tool call carried is
+// taken as the person's and given to the scorer as evidence that they engaged with the passage.
+// It never enters the document text or the hash. notes: officeNotes(file).
+export function addNoteEvents(events, notes, { label, key, agentText = '' }) {
+  const lastOwn = [...events].reverse().find((e) => !e.related);
+  const flat = (s) => String(s).replace(/\s+/g, ' ').trim();
+  for (const note of notes) {
+    const said = note.text.length > HAND_EDIT_CAP ? note.text.slice(0, HAND_EDIT_CAP) : note.text;
+    if (agentText.includes(flat(said))) continue;
+    const where = note.kind === 'note' ? `a speaker note on slide ${note.slide}` : note.anchor ? `a comment on the words "${flat(note.anchor)}"` : 'a comment';
+    const head = `[The person left ${where} in ${label} [ARTIFACT]. No agent call wrote it. It is not part of the document's text.]`;
+    events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_comment', file: key, final: true, n: events.length + 1, text: `${head}\n${said}`, said });
+  }
+  return events;
+}
+
 // ---------- rendering and chunking ----------
 
 const LABEL = {
   person: 'PERSON',
   person_form: 'PERSON FORM ANSWERS',
   person_edit: 'PERSON EDIT',
+  person_review: 'PERSON REVIEW COMMENT',
+  person_comment: 'PERSON COMMENT',
   ai_form: 'AI FORM',
   ai_text: 'AI',
   ai_tools: 'AI TOOL ACTIONS',
@@ -493,7 +641,7 @@ export function writePackage(dir, { events, chunks, artifactText, meta }) {
   chunks.forEach((c, i) => fs.writeFileSync(path.join(dir, names[i]), c, { mode: 0o600 }));
   fs.writeFileSync(path.join(dir, 'artifact.txt'), wrap(artifactText), { mode: 0o600 });
   fs.writeFileSync(path.join(dir, 'events.json'), JSON.stringify(events, null, 1), { mode: 0o600 });
-  const personCount = events.filter((e) => e.who === 'person' && e.kind !== 'person_edit').length;
+  const personCount = events.filter((e) => e.who === 'person' && e.kind !== 'person_edit' && e.kind !== 'person_review' && e.kind !== 'person_comment').length;
   const index = [
     `# didthework evidence package`,
     ``,

@@ -37,6 +37,13 @@ function meanRounded(values) {
   return Math.floor((2 * sum + v.length) / (2 * v.length));
 }
 
+// Editing needs a minimum size (December 17, 2026, Karl Wirth): below EDITING_FLOOR edited
+// characters, person and AI together, it is null (shown "n/a") and leaves the Writing or Building
+// average, because a change of a few characters was deciding the score (a formatter's seven
+// punctuation marks scored 5). A measure above 1,000 is sent scaled to 1,000, so the floor is
+// always tested on a true total. Same rule as site/src/score.js editingScore.
+export const EDITING_FLOOR = 100;
+
 // items: [{category, by, weight}], measures: {research:{person,ai}, drafting:{...}, editing:{...}}
 export function computeScores(items, measures) {
   const out = {};
@@ -56,7 +63,7 @@ export function computeScores(items, measures) {
   }
   for (const cat of DOING) {
     const m = (measures || {})[cat] || {};
-    out[cat] = scoreFrom(m.person, m.ai);
+    out[cat] = cat === 'editing' && (Number(m.person) || 0) + (Number(m.ai) || 0) < EDITING_FLOOR ? null : scoreFrom(m.person, m.ai);
   }
   return {
     thinking: meanRounded(THINKING.map((c) => out[c])),

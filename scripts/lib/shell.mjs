@@ -205,6 +205,8 @@ export function scriptWrites(body) {
     // ruby
     new RegExp(String.raw`File\.write\(\s*${arg}`, 'g'),
     new RegExp(String.raw`File\.open\(\s*${arg}\s*,\s*['"]([wa]\+?)['"]`, 'g'),
+    // python-docx, openpyxl, python-pptx and similar: <object>.save('<file>') (December 17, 2026)
+    new RegExp(String.raw`\.save\(\s*(?:filename\s*=\s*)?${arg}`, 'g'),
   ];
   const paths = [];
   let unresolved = 0;
@@ -255,13 +257,51 @@ function expandVars(w, env) {
     .replace(/^~(?=\/|$)/, os.homedir());
 }
 
-// Analyze a command. Returns {writes: [{path, content|null, append}], opaque: bool}.
-// `opaque` means a script or command may write files we cannot name.
+// Commands that rewrite files in the working tree without naming them (December 17, 2026): git
+// operations that move or merge the tree or run hooks (`git commit` runs pre-commit hooks, which
+// often run a formatter), formatters and fixers, and package scripts or make targets named like
+// one. A change seen after such a command is the AI's or unknown, never the person's hand edit.
+const GIT_TREE = /^(commit|merge|pull|rebase|stash|checkout|switch|reset|apply|am|cherry-pick|revert|restore|clean)$/;
+const FORMATTERS_ALWAYS = /^(black|isort|autopep8|yapf|goimports|rustfmt|swiftformat|stylua|ktlint|lint-staged|pre-commit|husky)$/;
+const FORMATTERS_FLAG = /^(prettier|eslint|biome|dprint|ruff|gofmt|rubocop|clang-format|standard|standardrb|swiftlint|shfmt|oxlint|stylelint)$/;
+const WRITE_FLAGS = new Set(['--write', '-w', '--fix', '-i', '-a', '-A', '--apply', '--unsafe-fixes', 'fmt', 'format', '--fix-type']);
+const SCRIPT_WORD = /(fmt|format|lint|fix|pretty|prettier|generate|codegen|codemod)/i;
+export function rewritesTree(name, args) {
+  const nonOpt = args.filter((a) => !a.startsWith('-'));
+  if (name === 'git') {
+    let k = 0;
+    while (k < args.length && args[k].startsWith('-')) k += args[k] === '-C' || args[k] === '-c' ? 2 : 1;
+    const sub = args[k] || '';
+    if (!GIT_TREE.test(sub)) return false;
+    const rest = args.slice(k + 1);
+    if (sub === 'stash' && /^(list|show)$/.test(rest[0] || '')) return false;
+    if ((sub === 'checkout' && rest.includes('-b')) || (sub === 'switch' && (rest.includes('-c') || rest.includes('--create')))) return false;
+    return true;
+  }
+  if (FORMATTERS_ALWAYS.test(name)) return true;
+  if (FORMATTERS_FLAG.test(name)) return args.some((a) => WRITE_FLAGS.has(a) || a.startsWith('--fix'));
+  if (/^(npx|pnpx|bunx)$/.test(name)) return nonOpt.length ? rewritesTree(path.basename(nonOpt[0]), args.slice(args.indexOf(nonOpt[0]) + 1)) : false;
+  if (/^(npm|pnpm|yarn|bun)$/.test(name)) {
+    if (/^(dlx|exec|x)$/.test(nonOpt[0] || '')) return nonOpt.length > 1 ? rewritesTree(path.basename(nonOpt[1]), args.slice(args.indexOf(nonOpt[1]) + 1)) : false;
+    const script = nonOpt[0] === 'run' || nonOpt[0] === 'run-script' ? nonOpt[1] : nonOpt[0];
+    return !!script && SCRIPT_WORD.test(script);
+  }
+  if (/^(make|just|task|rake)$/.test(name)) return nonOpt.some((a) => SCRIPT_WORD.test(a));
+  if (name === 'cargo') return /^(fmt|fix)$/.test(nonOpt[0] || '') || (nonOpt[0] === 'clippy' && args.includes('--fix'));
+  if (name === 'go') return /^(fmt|generate)$/.test(nonOpt[0] || '') || (nonOpt[0] === 'mod' && nonOpt[1] === 'tidy');
+  if (/^(dotnet|mix|terraform|deno|dart|zig)$/.test(name)) return /^(fmt|format)$/.test(nonOpt[0] || '');
+  return false;
+}
+
+// Analyze a command. Returns {writes: [{path, content|null, append}], opaque: bool, broad: bool}.
+// `opaque` means a script or command may write files we cannot name. `broad` means the command
+// may rewrite any file in the working tree (rewritesTree above).
 export function shellWrites(cmd, cwd) {
   let dir = cwd || '/';
   const env = new Map();
   const writes = [];
   let opaque = false;
+  let broad = false;
   const res = (p) => (p ? path.resolve(dir, expandVars(p, env)) : null);
   const add = (p, content = null, append = false) => {
     const r = res(p);
@@ -286,6 +326,7 @@ export function shellWrites(cmd, cwd) {
       add(r.target, content, r.op.endsWith('>>'));
     }
     if (!name) continue;
+    if (rewritesTree(name, args)) broad = true;
     if (name === 'cd' || name === 'pushd') {
       const target = nonOpt[0];
       dir = target ? res(target) : os.homedir();
@@ -342,6 +383,43 @@ export function shellWrites(cmd, cwd) {
       files.forEach((f) => add(f));
       continue;
     }
+    // Converters that write Office files (December 17, 2026): zip, pandoc -o <file> | --output[=]<file>,
+    // and soffice/libreoffice --convert-to <ext> <inputs>, which writes <input name>.<ext> in
+    // --outdir or the current folder.
+    // zip <archive> <files>: an Office file is a ZIP archive, so an agent can pack one by hand.
+    if (name === 'zip') {
+      if (nonOpt[0]) add(/\.[^./]+$/.test(nonOpt[0]) ? nonOpt[0] : `${nonOpt[0]}.zip`);
+      continue;
+    }
+    if (name === 'pandoc') {
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k];
+        if ((a === '-o' || a === '--output') && args[k + 1] !== undefined) add(args[++k]);
+        else if (a.startsWith('--output=')) add(a.slice(9));
+        else if (/^-o./.test(a)) add(a.slice(2));
+      }
+      continue;
+    }
+    if (/^(soffice|libreoffice|lowriter|localc|loimpress)$/.test(name)) {
+      let ext = null;
+      let outdir = null;
+      const inputs = [];
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k];
+        if (a === '--convert-to' && args[k + 1] !== undefined) ext = args[++k];
+        else if (a.startsWith('--convert-to=')) ext = a.slice(13);
+        else if (a === '--outdir' && args[k + 1] !== undefined) outdir = args[++k];
+        else if (a.startsWith('--outdir=')) outdir = a.slice(9);
+        else if (!a.startsWith('-')) inputs.push(a);
+      }
+      if (!ext) continue;
+      ext = ext.split(':')[0];
+      for (const inp of inputs) {
+        const base = path.basename(inp).replace(/\.[^.]*$/, '');
+        add(outdir ? path.join(outdir, `${base}.${ext}`) : `${base}.${ext}`);
+      }
+      continue;
+    }
     if (args.includes('--write') || args.includes('-w') && /^(prettier|eslint|black|gofmt|rustfmt)$/.test(name)) {
       nonOpt.forEach((a) => add(a));
       continue;
@@ -361,5 +439,5 @@ export function shellWrites(cmd, cwd) {
       continue;
     }
   }
-  return { writes, opaque };
+  return { writes, opaque, broad };
 }

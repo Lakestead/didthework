@@ -13,9 +13,20 @@
 
 const ID_KEYS = /^(document_?id|doc_?id|file_?id|spreadsheet_?id|presentation_?id|item_?id|drive_?item_?id|id|url|link|file_?url|document_?url)$/i;
 const META_KEYS = new Set(['name', 'title', 'new_name', 'new_title', 'trashed', 'starred', 'parents', 'add_parents', 'remove_parents', 'folder_id', 'parent_folder_id', 'description', 'user_google_email', 'supports_all_drives', 'drive_id']);
-const READ_VERB = /^(get|read|list|search|find|inspect|debug|export|download|fetch|view|query|check|describe|show|preview|copy|duplicate|open|lookup|retrieve|watch|subscribe)(_|$)/i;
-const WRITE_FIRST = /^(find_and_replace|find_replace|findreplace)/i;
-const META_NAME = /(permission|access|sharing|share|comment|label|star|public|move|rename|trash)/i;
+// Tool names come in snake_case (get_doc), kebab-case (get-drive-item, Softeria's Microsoft 365
+// server) and camelCase (getDriveItem). They are read in one form, snake_case in lower case
+// (December 17, 2026), so the rules below match all three.
+const READ_VERB = /^(get|read|list|search|find|inspect|debug|export|download|fetch|view|query|check|describe|show|preview|copy|duplicate|open|lookup|retrieve|watch|subscribe)(_|$)/;
+const WRITE_FIRST = /^(find_and_replace|find_replace|findreplace)/;
+const META_NAME = /(permission|access|sharing|share|comment|label|star|public|move|rename|trash)/;
+const COPY_VERB = /^(copy|duplicate)(_|$)/;
+export function snakeName(short) {
+  return String(short || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/[-\s.]+/g, '_')
+    .toLowerCase();
+}
 // Tools whose result is the artifact's text (used to see hand edits between two reads).
 const TEXT_READ = /(markdown|content|text|body)/i;
 const NOT_TEXT_READ = /(structure|debug|permission|comment|metadata|download|url|link)/i;
@@ -109,7 +120,7 @@ const channelOf = (input) => input?.channel_id ?? input?.channel ?? input?.chann
 // copy that created `ref`, the source id (`parent`).
 export function classify(use, resultText, ref) {
   if (use?.kind !== 'tool_use' || !isMcpTool(use.name)) return { role: null };
-  const short = shortName(use.name);
+  const short = snakeName(shortName(use.name));
   const reads = READ_VERB.test(short) && !WRITE_FIRST.test(short);
   const input = use.input || {};
   if (ref.type === 'slack') {
@@ -129,7 +140,7 @@ export function classify(use, resultText, ref) {
     return { role: 'write' };
   }
   if (resultText && String(resultText).includes(ref.id)) {
-    const copies = /^(copy|duplicate)/i.test(short);
+    const copies = COPY_VERB.test(short);
     if (reads && !copies) return { role: null };
     let parent = null;
     if (copies) {

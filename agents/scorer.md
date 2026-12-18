@@ -22,6 +22,8 @@ The evidence is a numbered list of events, `[E12] PERSON · <time> · session 1`
 - `PERSON`: a message the person typed or pasted, verbatim.
 - `PERSON FORM ANSWERS`: the person's answers to a form the AI put in front of them (the form is the `AI FORM` event it names). Each answer is a `Q:` line followed by `Picked:` (an option the AI wrote that the person chose), `Typed:` (the person's own words) or `Edited the AI's draft to:`. A decision made in a form is as much the person's as one typed in chat. Read every answer.
 - `PERSON EDIT`: a change the person made to the artifact by hand, outside the AI. `-` lines were removed, `+` lines are what the person wrote.
+- `PERSON REVIEW COMMENT`: a comment the person wrote on the pull request, on GitHub, after the code was written. The lines of code it is about are shown first as context and are not the person's words; only the text after `[Comment:]` is. Use it only in `understanding`, judged like a message (it may be `asked`, `followed_up`, `caught`, `corrected`, `shaped` or `restated`), quoting the comment's own words. Never use it for an item, and give it no entry in `rounds`.
+- `PERSON COMMENT`: a comment the person left in the document, or a speaker note on a slide, that no agent call wrote. It is not part of the document's text. It shows the person engaged with that passage.
 - `AI FORM`: a form the AI wrote for the person: questions and the options offered. It counts as AI.
 - `AI`: text the AI wrote in the conversation.
 - `AI TOOL ACTIONS`: compact notes of what the AI did with tools (files read with sizes, searches, web fetches, shell commands). Tool outputs are not shown.
@@ -94,7 +96,7 @@ Set `turning_point: true` only for items that changed what the work is, who it i
 
 Every item needs `event` (the number, e.g. 12) and `quote`: an exact, contiguous excerpt copied character for character from that event's text, said by the party in `by`.
 
-- For `by: person`, quote a PERSON, PERSON FORM ANSWERS or PERSON EDIT event (from a PERSON EDIT, only text on its `+` lines). For `by: ai`, quote an AI, AI FORM, AI TOOL ACTIONS, AI EDIT or AI SUBAGENT REPORT event.
+- For `by: person`, quote a PERSON, PERSON FORM ANSWERS, PERSON EDIT or PERSON COMMENT event (from a PERSON EDIT, only text on its `+` lines; from a PERSON COMMENT, only the comment itself, not the bracketed note above it). For `by: ai`, quote an AI, AI FORM, AI TOOL ACTIONS, AI EDIT or AI SUBAGENT REPORT event.
 - Quote the moment the substance entered the record (the earliest event), not a later restatement.
 - Keep quotes short (a phrase to two sentences) but long enough to show the substance. Do not fix typos, change punctuation, join text from two places, or add ellipses. Line breaks in the evidence are only wrapping; quote across them with a single space.
 - Copy each quote from the event text as you read it, not from memory or a paraphrase. Before writing your output, go back to each quoted event and check the quote character for character, including spelling, capitals and punctuation. If it does not match exactly, fix the quote or drop the item.
@@ -102,7 +104,7 @@ Every item needs `event` (the number, e.g. 12) and `quote`: an exact, contiguous
 
 # Rounds: classify the person's messages
 
-For every PERSON event and every PERSON FORM ANSWERS event, give one entry in `rounds` classifying what the message does, never by how long it is. Classify a form by its strongest answer: answers that only take the AI's recommended options are `approval`; an answer that turns an option down, types something different or changes the plan is a `redirect`, `new_idea` or `change_request`. Do not list PERSON EDIT events in `rounds`.
+For every PERSON event and every PERSON FORM ANSWERS event, give one entry in `rounds` classifying what the message does, never by how long it is. Classify a form by its strongest answer: answers that only take the AI's recommended options are `approval`; an answer that turns an option down, types something different or changes the plan is a `redirect`, `new_idea` or `change_request`. Do not list PERSON EDIT or PERSON COMMENT events in `rounds`.
 
 | type | example | round | 
 |---|---|---|
@@ -132,7 +134,7 @@ The person decides on the sign page which claims they stand behind.
 
 # Understanding: what the person has shown they grasp
 
-For each key claim, list the evidence in the record that the person understands it. This is separate from who thought of it or wrote it. Use the index of the claim in your `key_claims` list (the first claim is 0). One entry per piece of evidence; a claim may have several entries or none. Look in every kind of person event: messages, form answers and hand edits, in producing and related sessions alike.
+For each key claim, list the evidence in the record that the person understands it. This is separate from who thought of it or wrote it. Use the index of the claim in your `key_claims` list (the first claim is 0). One entry per piece of evidence; a claim may have several entries or none. Look in every kind of person event: messages, form answers, hand edits and comments in the document, in producing and related sessions alike. Judge a comment like a message (it may be `asked`, `caught`, `corrected`, `shaped` or `restated`).
 
 | `kind` | what the person did |
 |---|---|

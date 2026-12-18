@@ -62,22 +62,23 @@ import { runDirectly } from './lib/main.mjs';
 import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer, noteDeletion } from './lib/onboard.mjs';
 import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
-import { isOfficeFile, officeText, exportText } from './lib/office.mjs';
-import { buildEvents, addFinalHandEdits, renderChunks, writePackage } from './lib/evidence.mjs';
+import { isOfficeFile, officeText, officeTextVariants, officeNotes, exportText } from './lib/office.mjs';
+import { buildEvents, addFinalHandEdits, addReviewEvents, addFinalAppEdit, addNoteEvents, agentStrings, handEdit, renderChunks, writePackage } from './lib/evidence.mjs';
 import { FileTracker, measureFile, addMeasures, verifyVersions } from './lib/measures.mjs';
 import { verifyOutput, confirmRounds, cleanKeyClaims, verifyUnderstanding, verifySummary, SUMMARY_LEVEL, LEVEL_NAMES, canon, parseAgentJson } from './lib/verify.mjs';
-import { computeScores, scaleMeasures, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
+import { EDITING_FLOOR, computeScores, scaleMeasures, understandingScore, hashArtifact, hashLoose, sha256Hex, scoreLine, trailer, applyScoreLine, normalizeArtifact, fmt, statusWord } from './lib/score.mjs';
 import { checkLive, LIVE_REASONS } from './lib/livecheck.mjs';
-import { attributeApp } from './lib/appwriting.mjs';
+import { attributeApp, addedTokens } from './lib/appwriting.mjs';
 import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
 import { pruneVersions } from './lib/codex.mjs';
+import { snapDir, loadSnapshots } from './lib/officesnap.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
 import { agentFile } from './lib/files.mjs';
 
-export const SCORER_VERSION = '0.5.0';
+export const SCORER_VERSION = '0.6.0';
 // Stamp ids: 7 characters before November 26, 2026, 12 since.
 const ID_RE = /^[0-9A-Za-z]{6,12}$/;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -99,7 +100,7 @@ function parseArgs(argv) {
       if (['label', 'work-kind', 'replaces', 'model', 'max-chars', 'format', 'text', 'type', 'pr', 'range'].includes(k)) {
         flags[k] = v;
         i++;
-      } else if (k === 'session' || k === 'folder') {
+      } else if (k === 'session' || k === 'folder' || k === 'me') {
         (flags[k] ||= []).push(v);
         i++;
       } else if (k === 'wait') {
@@ -125,6 +126,7 @@ const WORK_KEEP_DAYS = 7;
 function pruneWork() {
   // The copies of files Codex edited (live/files) go after 90 days (December 7, 2026).
   pruneVersions();
+  pruneVersions(Date.now(), snapDir());
   const root = path.join(dtwHome(), 'work');
   let names = [];
   try {
@@ -162,11 +164,11 @@ function liveFileRecords(sessions) {
 }
 
 function trackerToJson(tr) {
-  return { path: tr.path, kind: tr.kind, raw: tr.raw === undefined ? '__undefined__' : tr.raw, baseline: tr.baseline ?? null, steps: tr.steps, dirty: tr.dirty, dirtyTurn: tr.dirtyTurn ?? null, turn: tr.turn ?? 0, lostReason: tr.lostReason ?? null };
+  return { path: tr.path, kind: tr.kind, other: tr.other ? { added: [...tr.other.added], removed: [...tr.other.removed] } : null, raw: tr.raw === undefined ? '__undefined__' : tr.raw, baseline: tr.baseline ?? null, steps: tr.steps, dirty: tr.dirty, dirtyTurn: tr.dirtyTurn ?? null, turn: tr.turn ?? 0, lostReason: tr.lostReason ?? null };
 }
 
 function trackerFromJson(j) {
-  const tr = new FileTracker(j.path, { kind: j.kind });
+  const tr = new FileTracker(j.path, { kind: j.kind, other: j.other || null });
   tr.raw = j.raw === '__undefined__' ? undefined : j.raw;
   tr.baseline = j.baseline === null ? undefined : j.baseline;
   tr.steps = j.steps;
@@ -211,7 +213,74 @@ export function appRefFor(spec, type, cwd = process.cwd()) {
   return parseRef(spec, type || null);
 }
 
-export function prepare({ file, commit, app, appType, textFile, pr, range, label, workKind, maxChars, noRelated = false, sessionIds = [], folders = [], withSources = false, cwd = process.cwd() }) {
+// Each file's own window for a commit or pull request (December 17, 2026). A file's window starts
+// when the history before this change last changed that file, and never later than the old single
+// window did (the base commit's time), so work done before a newer commit on the base branch still
+// counts after a rebase, a squash or a merge of the base into the branch. A file with no earlier
+// history (a new file), or one untouched for a long time, reaches back RELATED_DAYS at most, or to
+// the base commit when that is older.
+function fileWindows(root, base, files, baseTime, to) {
+  const floor = Math.min(baseTime, to - RELATED_DAYS * 86_400_000);
+  const fileFrom = new Map(files.map((f) => [path.resolve(f), base ? Math.max(G.lastTouchTime(root, base, f) ?? 0, floor) : 0]));
+  return { fileFrom, from: files.length ? Math.min(...fileFrom.values()) : baseTime };
+}
+
+// Where the evidence starts for a commit or pull request: at the base commit's time, as before,
+// or earlier when a producing session first changed one of the files before that (inside the
+// file's own window), in which case it starts at the person's message that led to that change.
+// The files' windows can reach back 30 days, and the conversation about earlier commits in
+// between is not evidence for this one.
+function evidenceFrom(sessions, baseTime) {
+  let from = baseTime;
+  for (const s of sessions) {
+    const t0 = Date.parse(s.firstTouch);
+    if (!(t0 < from)) continue;
+    const asked = s.records.filter((r) => r.kind === 'person' && Date.parse(r.t) <= t0).map((r) => Date.parse(r.t));
+    from = Math.min(from, asked.length ? Math.max(...asked) : t0);
+  }
+  return from;
+}
+
+// Whose commits are the stamping person's (December 17, 2026, Karl Wirth: a pull request stamp
+// covers the whole pull request, and other people's and bots' changes are credited to nobody).
+// The person's addresses: `git config user.email`, addresses given with --me, and the GitHub
+// no-reply addresses of the signed-in GitHub CLI account (asked only when a commit uses one).
+// When no commit of the range carries any of them, the address on the most commits is taken as the
+// person's and the report says so. Not the person's: a merge commit (it brings the base branch's
+// lines), a commit by another author or a bot, and a commit with a human co-author who is not the
+// person (an applied review suggestion). A co-author line naming an AI tool changes nothing: what
+// the agent wrote is already in the session record.
+const AI_COAUTHOR = /claude|anthropic|copilot|codex|openai|cursor|gemini|grok|devin|aider|\[bot\]/i;
+export function authorship(root, commits, extra = []) {
+  const mine = new Set([G.configEmail(root), ...extra.map((e) => String(e).toLowerCase())].filter(Boolean));
+  const plain = commits.filter((c) => c.parents.length <= 1);
+  if (plain.some((c) => !mine.has(c.email) && /users\.noreply\.github\.com$/.test(c.email))) {
+    const login = G.ghLogin(root).toLowerCase();
+    if (login) for (const c of plain) if (c.email === `${login}@users.noreply.github.com` || c.email.endsWith(`+${login}@users.noreply.github.com`)) mine.add(c.email);
+  }
+  let assumed = '';
+  if (plain.length && !plain.some((c) => mine.has(c.email))) {
+    const n = new Map();
+    for (const c of plain) if (!/\[bot\]/i.test(c.name + c.email)) n.set(c.email, (n.get(c.email) || 0) + 1);
+    assumed = [...n].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+    if (assumed) mine.add(assumed);
+  }
+  const others = [];
+  for (const c of commits) {
+    let why = '';
+    if (c.parents.length > 1) why = 'a merge';
+    else if (/\[bot\]/i.test(c.name + c.email)) why = `by the bot ${c.name}`;
+    else if (!mine.has(c.email)) why = `by ${c.name}`;
+    else {
+      const co = c.coauthors.find((a) => !mine.has(a.email) && !AI_COAUTHOR.test(a.name + ' ' + a.email));
+      if (co) why = `co-authored by ${co.name}`;
+    }
+    if (why) others.push({ sha: c.sha, why });
+  }
+  return { mine: [...mine], assumed, others };
+}
+
+export function prepare({ file, commit, app, appType, textFile, pr, range, label, workKind, maxChars, noRelated = false, sessionIds = [], folders = [], withSources = false, me = [], cwd = process.cwd() }) {
   pruneWork();
   const runId = newRunId();
   const dir = workDir(runId);
@@ -226,6 +295,7 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
   let candidates = [];
   let relWindow;
   let finals = null; // final content per tracker, for hand edits after the record last saw it
+  let reviewPr = null; // a pull request number: its review comments are read after the events
   let hashText = null; // commits and pull requests: the patch whose SHA-256 is the artifact hash
 
   if (app) {
@@ -236,7 +306,9 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     const T = TYPES[ref.type];
     const found = findConnectorSessions(ref);
     sessions = found.sessions;
-    if (!sessions.length) throw new Error(`no Claude Code or Codex session created or changed this ${T.label} (${ref.id}) through a connector, so there is nothing to score`);
+    if (!sessions.length) throw new Error(`no Claude Code or Codex session created, changed or read this ${T.label} (${ref.id}) through a connector, so there is nothing to score`);
+    // A document the agent only read or reviewed (December 17, 2026): Writing is n/a.
+    const review = !!found.reviewOnly;
     ({ related, window: relWindow } = addRelated(sessions, {
       names: ref.needles,
       paths: [],
@@ -245,7 +317,7 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       extraHit: (r) => r.kind === 'tool_use' && classify(r, '', ref).role === 'read',
     }));
     const connector = { key: ref.key, id: ref.id, label: `the ${T.label}`, measured: T.measured, touches: found.touches, reads: found.reads, invalidating: found.invalidating };
-    built = buildEvents([...sessions, ...related], new Map(), { kind, cutAfterLastTouch: true, related: relWindow, connector });
+    built = buildEvents([...sessions, ...related], new Map(), { kind, cutAfterLastTouch: true, related: relWindow, connector, cutIds: review ? new Set(sessions.flatMap((s) => s.readIds || [])) : null });
     let text;
     let textFrom;
     if (textFile) {
@@ -265,12 +337,23 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       app: { type: ref.type, id: ref.id, key: ref.key, label: T.label, members: found.members.map((m) => ({ id: m.id, until: Number.isFinite(m.until) ? new Date(m.until).toISOString() : null, via: m.via })) },
       text_from: textFrom,
       artifact_key: ref.key,
-      measured: T.measured,
+      measured: review ? false : T.measured,
+      ...(review ? { review_only: true, trust_note: LIVE_REASONS.noSession } : {}),
       // The connector calls that created or changed it, checked against the live record's `tool`
       // records at finalize (plugin 0.12.0; older sessions have none, so they stay Self-scored).
       live_tools: [...found.touches.keys()],
     };
-    timelineExtra = { app_text: text, ...(built.app ? { app_trace: built.app } : {}) };
+    timelineExtra = { app_text: text, ...(built.app && !review ? { app_trace: built.app } : {}) };
+    // Text the person added after the agent's last clean read reaches the scorer too.
+    if (built.app) addFinalAppEdit(built.events, { label: `the ${T.label}`, key: ref.key, lastRead: built.app.lastRead, finalText: text });
+    // Comments and speaker notes in an exported .docx or .pptx, as evidence for the scorer only.
+    if (textFile && isOfficeFile(textFrom)) {
+      try {
+        addNoteEvents(built.events, officeNotes(textFrom), { label: `the ${T.label}`, key: ref.key, agentText: agentStrings(sessions) });
+      } catch {
+        // an export whose comments cannot be read still stamps
+      }
+    }
     label = label ?? (textFile ? path.basename(textFile).replace(/\.[^.]+$/, '').replace(/_[0-9a-f]{6,}$/, '') : T.label);
     workKind = workKind ?? T.workKind;
   } else if (file) {
@@ -279,10 +362,17 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     if (!fs.existsSync(abs)) throw new Error(`no such file: ${abs}`);
     const office = isOfficeFile(abs);
     sessions = findDocSessions(abs);
-    if (!sessions.length) throw new Error(`no Claude Code or Codex session ${office ? 'ran a script that wrote' : 'edited'} ${abs}, so there is nothing to score`);
+    if (!sessions.length) throw new Error(`no Claude Code or Codex session ${office ? 'ran a script that wrote or read' : 'edited'} ${abs}, so there is nothing to score`);
+    // An Office file the agent only read or reviewed (December 17, 2026): its reads end the
+    // evidence, none of them is an edit, and Writing is n/a.
+    const review = !!sessions.reviewOnly;
     // Office files are written by scripts: their versions cannot be rebuilt, so no tracker.
     targets = office ? new Map() : new Map([[abs, {}]]);
-    const extraTouches = office ? new Map(sessions.flatMap((s) => (s.touchIds || []).map((id) => [id, abs]))) : null;
+    const extraTouches = office && !review ? new Map(sessions.flatMap((s) => (s.touchIds || []).map((id) => [id, abs]))) : null;
+    const cutIds = review ? new Set(sessions.flatMap((s) => s.readIds || [])) : null;
+    // The hook's local snapshots of the file's text (officesnap.mjs), from the producing sessions.
+    const snaps = office ? loadSnapshots(sessions.map((s) => s.sessionId).filter(Boolean), abs) : null;
+    const snapCount = snaps?.size || 0;
     // Earlier sessions that wrote the documents these sessions read (or files under --folder).
     // They are offered, and added only with --with-sources or --session.
     const lastTouch = Math.max(...sessions.map((s) => Date.parse(s.lastTouch)).filter((x) => !Number.isNaN(x)));
@@ -292,13 +382,35 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     ({ related, window: relWindow } = addRelated(sessions, { names: [path.basename(abs), abs], paths: [abs], noRelated, sessionIds: wanted }));
     const taken = new Set(related.map((s) => s.file));
     candidates = found.filter((c) => !taken.has(c.file));
-    built = buildEvents([...sessions, ...related], targets, { kind, cutAfterLastTouch: true, related: relWindow, extraTouches });
+    built = buildEvents([...sessions, ...related], targets, { kind, cutAfterLastTouch: true, related: relWindow, extraTouches, cutIds, ...(snaps?.size ? { officeSnaps: { snaps, path: abs } } : {}) });
     const raw = office ? officeText(abs) : fs.readFileSync(abs, 'utf8');
     artifactText = normalizeArtifact(raw);
+    let officeTrace = null;
+    if (built.office) {
+      // Text in the file now beyond the last snapshot was added by hand after it.
+      const last = built.office.last;
+      if (last !== null && last !== artifactText) {
+        built.office.handAdds.push(...addedTokens(last, artifactText));
+        const h = handEdit(abs, last, artifactText);
+        const lastOwn = [...built.events].reverse().find((e) => !e.related);
+        if (h) built.events.push({ t: lastOwn?.t ?? null, session: lastOwn?.session ?? 1, who: 'person', kind: 'person_edit', file: abs, final: true, n: built.events.length + 1, ...h });
+      }
+      // Writing is measured from the snapshots only when the agent wrote the file; a file it only
+      // read keeps Writing n/a, with the text already in it unknown.
+      if (!review && built.office.inserts.length) officeTrace = { inserts: built.office.inserts, handAdds: built.office.handAdds, reads: [], lastRead: null };
+    }
+    // The person's own comments and speaker notes, as evidence for the scorer only.
+    if (office) {
+      try {
+        addNoteEvents(built.events, officeNotes(abs), { label: path.basename(abs), key: abs, agentText: agentStrings(sessions) });
+      } catch {
+        // a file whose comments cannot be read still stamps
+      }
+    }
     manifestExtra = office
-      ? { file: abs, source: 'office', measured: false, artifact_key: `doc:${abs}`, trust_note: LIVE_REASONS.scripts }
+      ? { file: abs, source: 'office', measured: false, artifact_key: `doc:${abs}`, trust_note: review ? LIVE_REASONS.noSession : LIVE_REASONS.scripts, ...(review ? { review_only: true } : {}), ...(officeTrace ? { snapshots: snapCount } : {}) }
       : { file: abs };
-    if (office) timelineExtra = { app_text: raw };
+    if (office) timelineExtra = { app_text: raw, ...(officeTrace ? { app_trace: officeTrace } : {}) };
     else finals = new Map([[abs, raw]]);
     label = label ?? path.basename(abs);
     workKind = workKind ?? 'doc';
@@ -327,19 +439,39 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     }
     const mb = G.mergeBase(root, base, headSha);
     if (mb === headSha) throw new Error('the range has no commits');
-    const from = G.commitInfo(root, mb).time;
     const to = G.commitInfo(root, headSha).time + 2 * 60_000;
     const files = G.rangeFiles(root, mb, headSha);
-    sessions = findCommitSessions(root, files, from, to);
+    // The branch's own commits, and the commit it first grew from: after the base branch was
+    // merged into it, the merge base is the newer base commit, but the work began at the fork.
+    const commits = G.rangeCommits(root, mb, headSha);
+    const fork = commits[0]?.parents[0] || mb;
+    const baseTime = Math.min(G.commitInfo(root, mb).time, G.commitInfo(root, fork).time);
+    const { fileFrom, from: earliest } = fileWindows(root, fork, files, baseTime, to);
+    sessions = findCommitSessions(root, files, earliest, to, fileFrom);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of this ${pr ? 'pull request' : 'range'} while it was being written`);
-    targets = new Map(files.map((f) => [path.resolve(f), { parentContent: G.showFile(root, mb, f) }]));
+    const from = evidenceFrom(sessions, baseTime);
+    const who = authorship(root, commits, me);
+    const otherLines = who.others.map((c) => G.commitLines(root, c.sha));
+    const otherOf = (f) => {
+      const o = { added: [], removed: [] };
+      for (const m of otherLines) {
+        const l = m.get(path.resolve(f)) || m.get(f);
+        if (!l) continue;
+        o.added.push(...l.added);
+        o.removed.push(...l.removed);
+      }
+      return o.added.length || o.removed.length ? o : null;
+    };
+    const scopeParents = Object.fromEntries(files.map((f) => [path.resolve(f), G.showFile(root, mb, f)]));
+    targets = new Map(files.map((f) => [path.resolve(f), { parentContent: G.showFile(root, fork, f), other: otherOf(f) }]));
+    reviewPr = info ? info.number : null;
     ({ related, window: relWindow } = addRelated(sessions, {
       names: [...files.flatMap((f) => [path.relative(root, f), f]), ...(info ? [info.url, `#${info.number}`].filter(Boolean) : [])],
       paths: files.map((f) => path.resolve(f)),
       noRelated,
       sessionIds,
     }));
-    built = buildEvents([...sessions, ...related], targets, { kind, window: { from, to }, related: relWindow });
+    built = buildEvents([...sessions, ...related], targets, { kind, window: { from, to }, fileFrom, related: relWindow });
     hashText = G.rangePatch(root, mb, headSha);
     const body = String(info?.body || '').trim();
     artifactText = body ? `Pull request description:\n${body}\n\n${hashText}` : hashText;
@@ -352,10 +484,11 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       window: { from, to },
       pr: info ? { number: info.number, url: info.url, base: info.baseRefName, head: info.headRefName } : null,
       artifact_key: info ? `pr:${root}#${info.number}` : `range:${root}:${mb}..${headSha}`,
+      authors: { mine: who.mine, assumed: who.assumed, commits: commits.length, others: who.others.map((c) => ({ sha: c.sha.slice(0, 10), why: c.why })) },
     };
     timelineExtra = {
       finals: Object.fromEntries(files.map((f) => [path.resolve(f), G.showFile(root, headSha, f)])),
-      parents: Object.fromEntries([...targets].map(([f, v]) => [f, v.parentContent])),
+      parents: scopeParents,
     };
     finals = timelineExtra.finals;
     label = label ?? (info?.title || `${path.basename(root)} ${mb.slice(0, 7)}..${headSha.slice(0, 7)}`).slice(0, 120);
@@ -367,11 +500,13 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     const info = G.commitInfo(root, sha);
     if (info.parents.length > 1) throw new Error('merge commits are not scored');
     const parent = info.parents[0] || null;
-    const from = parent ? G.commitInfo(root, parent).time : 0;
     const to = info.time + 2 * 60_000; // clock slack
     const files = G.changedFiles(root, sha);
-    sessions = findCommitSessions(root, files, from, to);
+    const baseTime = parent ? G.commitInfo(root, parent).time : 0;
+    const { fileFrom, from: earliest } = fileWindows(root, parent, files, baseTime, to);
+    sessions = findCommitSessions(root, files, earliest, to, fileFrom);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of ${sha.slice(0, 10)} between the previous commit and this one`);
+    const from = evidenceFrom(sessions, baseTime);
     targets = new Map(files.map((f) => [path.resolve(f), { parentContent: parent ? G.showFile(root, parent, f) : '' }]));
     ({ related, window: relWindow } = addRelated(sessions, {
       names: files.flatMap((f) => [path.relative(root, f), f]),
@@ -379,7 +514,7 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
       noRelated,
       sessionIds,
     }));
-    built = buildEvents([...sessions, ...related], targets, { kind, window: { from, to }, related: relWindow });
+    built = buildEvents([...sessions, ...related], targets, { kind, window: { from, to }, fileFrom, related: relWindow });
     artifactText = G.commitPatch(root, sha);
     hashText = artifactText;
     manifestExtra = { repo: root, sha, parent, subject: info.subject, window: { from, to } };
@@ -395,6 +530,14 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
   const { events, trackers } = built;
   // Changes the person made by hand after the record last saw each file.
   if (finals) addFinalHandEdits(events, trackers, finals);
+  // A pull request: the person's own review comments, read through the GitHub CLI.
+  let reviewComments = 0;
+  if (reviewPr !== null) {
+    const login = G.ghLogin(G.repoRoot(cwd));
+    const texts = login ? G.prReviewTexts(G.repoRoot(cwd), reviewPr).filter((c) => c.login === login) : [];
+    reviewComments = texts.length;
+    addReviewEvents(events, texts);
+  }
   const { chunks, aiCap, totalChars } = renderChunks(events, { maxChars: maxChars ? Number(maxChars) : undefined });
   const names = writePackage(dir, { events, chunks, artifactText, meta: { label, kind, sessions: sessions.length, related: related.length, aiCap } });
   const evidenceChars = totalChars + artifactText.length;
@@ -408,9 +551,11 @@ export function prepare({ file, commit, app, appType, textFile, pr, range, label
     related_sessions: related.map((s) => ({ file: s.file, sessionId: s.sessionId, cwd: s.cwd, explicit: !!s.explicit, mentions: s.touches, firstMention: s.firstTouch, lastMention: s.lastTouch })),
     candidate_sessions: candidates,
     events: events.length,
-    person_messages: events.filter((e) => e.who === 'person' && e.kind !== 'person_edit').length,
+    person_messages: events.filter((e) => e.who === 'person' && e.kind !== 'person_edit' && e.kind !== 'person_review' && e.kind !== 'person_comment').length,
+    review_comments: reviewComments,
     form_answers: events.filter((e) => e.kind === 'person_form').length,
     hand_edits: events.filter((e) => e.kind === 'person_edit').length,
+    comments: events.filter((e) => e.kind === 'person_comment').length,
     chunks: names,
     ai_text_cap: aiCap,
     evidence_chars: evidenceChars,
@@ -527,7 +672,7 @@ export function computeRun(runId, output, opts = {}) {
   // From a form only the text the person typed counts, never an option they picked; a hand edit is
   // already measured as editing.
   const personPool = events
-    .filter((e) => e.who === 'person' && !e.related && e.kind !== 'person_edit')
+    .filter((e) => e.who === 'person' && !e.related && e.kind !== 'person_edit' && e.kind !== 'person_review' && e.kind !== 'person_comment')
     .map((e) => ({ t: Date.parse(e.t), text: e.kind === 'person_form' ? e.typed || '' : e.text }))
     .filter((m) => m.text);
 
@@ -570,7 +715,7 @@ export function computeRun(runId, output, opts = {}) {
         ...(tr.reads || []),
       ];
       appWriting = attributeApp({ finalText: normalizeArtifact(text), inserts: tr.inserts, persons: personPool, handAdds: tr.handAdds, lastRead: tr.lastRead, others });
-      if (appWriting.measured) perFile.push({ file: manifest.app.key, drafting: appWriting.drafting, editing: { person: 0, ai: 0, unknown: 0 } });
+      if (appWriting.measured) perFile.push({ file: manifest.app?.key || manifest.file, drafting: appWriting.drafting, editing: { person: 0, ai: 0, unknown: 0 } });
     }
   } else if (manifest.kind === 'doc') {
     const current = fs.readFileSync(manifest.file, 'utf8');
@@ -667,6 +812,16 @@ export function computeRun(runId, output, opts = {}) {
       }
     }
   }
+  // A stamp that relies on a review comment is Self-scored (December 17, 2026, Karl Wirth): the
+  // comment was written on GitHub, where the live record does not reach. It relies on one when a
+  // key claim's level would be lower without the review comments.
+  const isReview = (e) => events.find((x) => x.n === e.event)?.kind === 'person_review';
+  understanding.fromReview = understanding.levels.map((lv, c) => {
+    const rest = understanding.evidence.filter((e) => e.claim === c && !isReview(e));
+    const without = Math.max(0, ...rest.map((e) => e.level), understanding.raised?.includes(c) && rest.some((e) => e.kind === 'origin') && rest.length > 1 ? 3 : 0, understanding.summary[c] ? SUMMARY_LEVEL : 0);
+    return understanding.evidence.some((e) => e.claim === c && isReview(e)) && without < lv ? 1 : 0;
+  });
+  if (understanding.fromReview.some(Boolean) && payload.live.claimed === 'live') payload.live = { claimed: 'self', reason: LIVE_REASONS.review, sessions: [] };
   payload.understanding = { claims: keyClaims.length, levels: understanding.levels };
   if (understanding.summary.some(Boolean)) payload.understanding.summary = understanding.summary;
   // Scored from the measures as the site receives them (score.mjs scaleMeasure, December 7, 2026),
@@ -680,6 +835,7 @@ export function computeRun(runId, output, opts = {}) {
     verified: v,
     rounds: r,
     unknown: { drafting: sum.drafting.unknown, editing: sum.editing.unknown },
+    nobody: perFile.reduce((acc, f) => ({ format: acc.format + (f.nobody?.format || 0) + (f.nobody?.['format+other'] || 0), other: acc.other + (f.nobody?.other || 0) }), { format: 0, other: 0 }),
     appWriting,
     versions: fileRecs ? versions : null,
     perFile,
@@ -702,12 +858,25 @@ function report(res, line) {
   }
   if (mf.pr) out.push(`Pull request #${mf.pr.number} ${mf.pr.url} (${mf.pr.head} into ${mf.pr.base})`);
   const aw = res.appWriting;
-  if (aw?.measured) out.push(`Writing is measured from the agent's own edits: ${Math.round((100 * aw.traced) / aw.total)}% of the text is traced (person ${aw.drafting.person} chars, AI ${aw.drafting.ai}, unknown ${aw.drafting.unknown}, not sent). Edits in the ${mf.app?.label || 'app'} are made by position, so editing is not measured.`);
-  else if (mf.measured === false) out.push(`Writing is n/a because ${mf.source === 'office' ? 'the file was written by scripts, so its versions cannot be rebuilt' : aw ? `${aw.reason}, which is too little to score (never guessed)` : `edits in the ${mf.app?.label || 'app'} are made by position, so its versions cannot be rebuilt`}, and drafting and editing are not measured.`);
+  const office = mf.source === 'office';
+  if (aw?.measured) out.push(`Writing is measured from ${office ? 'snapshots of the file taken on this machine after each agent command' : "the agent's own edits"}: ${Math.round((100 * aw.traced) / aw.total)}% of the text is traced (person ${aw.drafting.person} chars, AI ${aw.drafting.ai}, unknown ${aw.drafting.unknown}, not sent). ${office ? 'The file is written by scripts' : `Edits in the ${mf.app?.label || 'app'} are made by position`}, so editing is not measured.`);
+  else if (mf.measured === false) out.push(`Writing is n/a because ${mf.review_only ? 'the agent only read or reviewed it, so the text already in it is not traced' : aw ? `${aw.reason}, which is too little to score (never guessed)` : office ? 'the file was written by scripts and no snapshots of it were taken on this machine, so its versions cannot be rebuilt' : `edits in the ${mf.app?.label || 'app'} are made by position, so its versions cannot be rebuilt`}, and drafting and editing are not measured.`);
   out.push(`Thinking ${fmt(s.thinking)}: Direction ${fmt(s.direction)} · Insights ${fmt(s.insights)} · Questions ${fmt(s.questions)}`);
   out.push(`${res.payload.kind === 'commit' ? 'Building' : 'Writing'} ${fmt(s.doing)}: Research ${fmt(s.research)} · Drafting ${fmt(s.drafting)} · Editing ${fmt(s.editing)}`);
   const m = res.payload.measures;
   out.push(`Measures: research person ${m.research.person} / ai ${m.research.ai}; drafting chars person ${m.drafting.person} / ai ${m.drafting.ai} (unknown ${res.unknown.drafting}, not sent); editing chars person ${m.editing.person} / ai ${m.editing.ai} (unknown ${res.unknown.editing}, not sent)`);
+  if (res.payload.kind === 'commit') {
+    // Text with no record is credited to nobody (CONTRACT.md); say how much and why, so a low or
+    // n/a Building score can be read.
+    const u = res.unknown;
+    if (u.drafting > 0) out.push(`No record: ${u.drafting} characters this ${mf.source ? 'pull request' : 'commit'} adds have no agent record (typed before the agent touched the file, or in a file no session wrote). They are credited to nobody, and nothing shows who typed them.`);
+    if (res.nobody?.format) out.push(`Formatting: ${res.nobody.format} characters of quote, comma, semicolon and bracket changes made outside the agent are credited to nobody (a formatter or a pre-commit hook makes such changes).`);
+    const a = mf.authors;
+    if (a?.others?.length) out.push(`Other authors: ${a.others.length} of ${a.commits} commits are credited to nobody (${a.others.slice(0, 6).map((c) => `${c.sha.slice(0, 7)} ${c.why}`).join('; ')}${a.others.length > 6 ? '; …' : ''}).`);
+    if (a?.assumed) out.push(`Your commits: none carries your git address, so the commits by ${a.assumed} are taken as yours. Name your addresses with --me <address> at prepare to change this.`);
+    if (s.editing == null && m.editing.person + m.editing.ai > 0) out.push(`Editing is n/a: fewer than ${EDITING_FLOOR} edited characters, which is too little to score.`);
+    if (mf.review_comments) out.push(`Review comments: ${mf.review_comments} of your own on the pull request are in the record${res.understanding?.fromReview?.some(Boolean) ? ', and Understanding relies on one, so the stamp is Self-scored' : ''}.`);
+  } else if (s.editing == null && m.editing.person + m.editing.ai > 0) out.push(`Editing is n/a: fewer than ${EDITING_FLOOR} edited characters, which is too little to score.`);
   const tp = res.payload.items.filter((i) => i.turning_point);
   out.push(`Turning points: person ${tp.filter((i) => i.by === 'person').length} of ${tp.length}`);
   if (res.versions && res.versions.checked) {
@@ -1094,6 +1263,17 @@ function trailerArgs(t) {
   return String(t).split('\n').map((l) => `--trailer '${l.replace(/'/g, `'\\''`)}'`).join(' ');
 }
 
+// Does an Office file still give the hash it was stamped with? The current extraction is tried
+// first, then the one plugins before 0.23.0 used, so a mark made then still checks (December 17,
+// 2026, Karl Wirth).
+export function officeMatchesHash(file, hash) {
+  try {
+    return officeTextVariants(file).some((t) => hashArtifact(t) === hash);
+  } catch {
+    return false;
+  }
+}
+
 // Rewrite the score line (doc) or print the trailer (commit) from the local record, after picking
 // up a signature made since.
 async function refreshLine(id) {
@@ -1113,6 +1293,9 @@ async function refreshLine(id) {
     if (b) process.stdout.write(`Badge updated in ${b.file}. For the README:\n${b.markdown}\n`);
   } else {
     process.stdout.write(`${m.line}\n`);
+    if (kind === 'doc' && rec.file && isOfficeFile(rec.file) && fs.existsSync(rec.file) && !officeMatchesHash(rec.file, rec.payload?.artifact_hash)) {
+      process.stdout.write(`Warning: ${rec.file} changed since it was stamped; the mark is for an earlier version.\n`);
+    }
     if (rec.app || rec.source === 'office') process.stdout.write(`If the mark is already placed, replace it with: dtw mark ${id} --format html (or text)\n`);
   }
   rec.line = m.line;
@@ -1536,15 +1719,26 @@ async function main() {
         maxChars: flags['max-chars'],
         noRelated: !!flags['no-related'],
         sessionIds: flags.session || [],
+        me: flags.me || [],
         folders: flags.folder || [],
         withSources: !!flags['with-sources'],
       });
       const lines = [
         `Prepared ${manifest.kind} "${manifest.label}"${manifest.app ? ` from ${manifest.app.label} ${manifest.app.id}` : manifest.pr ? ` (pull request #${manifest.pr.number})` : ''}`,
         ...(manifest.app && manifest.app.members.length > 1 ? [`Copy chain: ${manifest.app.members.map((m, i) => (i ? `copied from ${m.id}, edits before ${m.until?.slice(0, 16).replace('T', ' ')} UTC count` : m.id)).join('; ')}`] : []),
-        ...(manifest.measured === false ? [manifest.source === 'app' ? 'Writing will be measured from the text the agent\'s own edits carried in, when at least half of the text can be traced; otherwise it is n/a.' : 'Writing will be n/a because versions cannot be rebuilt, and Thinking and Understanding are still scored.'] : []),
+        ...(manifest.measured === false
+          ? [
+              manifest.review_only
+                ? 'The agent only read or reviewed it, so Writing will be n/a, and Thinking and Understanding are still scored.'
+                : manifest.source === 'app'
+                  ? 'Writing will be measured from the text the agent\'s own edits carried in, when at least half of the text can be traced; otherwise it is n/a.'
+                  : manifest.snapshots
+                    ? `Writing will be measured from ${manifest.snapshots} snapshot(s) of the file taken on this machine, when at least half of the text can be traced; otherwise it is n/a.`
+                    : 'Writing will be n/a because versions cannot be rebuilt, and Thinking and Understanding are still scored.',
+            ]
+          : []),
         ...(manifest.trust_note ? [`Trust will be Self-scored: ${manifest.trust_note}`] : []),
-        `Producing sessions (changed the artifact): ${manifest.sessions.length}`,
+        manifest.review_only ? `Sessions that read or reviewed it: ${manifest.sessions.length}` : `Producing sessions (changed the artifact): ${manifest.sessions.length}`,
         ...manifest.sessions.map((s) => `  ${s.sessionId || path.basename(s.file)}  ${s.firstTouch?.slice(0, 16)} to ${s.lastTouch?.slice(0, 16)}  (${s.touches} edits${s.shellTouches ? `, ${s.shellTouches} by shell` : ''})`),
         `Related sessions (no edits, so they count for Thinking and rounds only): ${manifest.related_sessions.length}`,
         ...manifest.related_sessions.map((s) => `  ${s.sessionId || path.basename(s.file)}  ${s.explicit ? '(--session)' : `${s.firstMention?.slice(0, 16)} to ${s.lastMention?.slice(0, 16)}  (${s.mentions} mentions or reads)`}`),
@@ -1556,7 +1750,7 @@ async function main() {
               'Ask the person whether the thinking behind this work started in any of them. To include some, run prepare again with --session <id> for each, or --with-sources for all of them.',
             ]
           : []),
-        `Events: ${manifest.events} (person messages: ${manifest.person_messages}, of which form answers: ${manifest.form_answers}; hand edits: ${manifest.hand_edits})`,
+        `Events: ${manifest.events} (person messages: ${manifest.person_messages}, of which form answers: ${manifest.form_answers}; hand edits: ${manifest.hand_edits}${manifest.comments ? `; comments in the document: ${manifest.comments}` : ''})`,
         `Evidence: ${manifest.evidence_chars} chars in ${manifest.chunks.length} chunk(s), about ${manifest.est_tokens.toLocaleString('en-US')} tokens for the scorer to read${manifest.ai_text_cap ? ` (long AI texts shortened to ~${manifest.ai_text_cap} chars)` : ''}`,
         `Evidence package: ${path.join(dir, 'INDEX.md')}`,
         `RUN_ID=${manifest.run_id}`,

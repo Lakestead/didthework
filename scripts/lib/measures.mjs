@@ -95,6 +95,89 @@ export function diffLines(a, b, limit = 25_000_000) {
   return { pairs };
 }
 
+// ---------- outside changes that nobody typed (December 17, 2026) ----------
+// A formatter changes quotes, semicolons, commas, brackets and layout and leaves every word where
+// it was. A block whose words and other punctuation are the same before and after is such a
+// change, whoever ran the formatter (the person, a pre-commit hook, an editor on save), and is
+// credited to nobody. A changed operator (`<` to `<=`) or word is not formatting.
+const FORMAT_PUNCT = new Set(["'", '"', '`', ';', ',', '(', ')', '{', '}', '[', ']']);
+const core = (lines) => lines.flatMap((l) => tokenize(l)).filter((t) => !FORMAT_PUNCT.has(t)).join('\u0001');
+export function formattingOnly(rem, add) {
+  return core(rem) === core(add);
+}
+// A block that mixes reformatted lines with other changes: the block with each removed line
+// replaced by the added line that is the same line reformatted, or null when there is none.
+export function formattingPartial(rem, add) {
+  const used = new Set();
+  let hit = false;
+  const out = rem.map((r) => {
+    const c = core([r]);
+    if (!c) return r;
+    const j = add.findIndex((a, idx) => !used.has(idx) && a !== r && core([a]) === c);
+    if (j < 0) return r;
+    used.add(j);
+    hit = true;
+    return add[j];
+  });
+  return hit ? out : null;
+}
+
+// Lines that commits by other authors (or merges from the base branch) added and removed in one
+// file: {added: Set, removed: Set} of trimmed lines. A changed block made only of those lines
+// arrived with such a commit, so it is credited to nobody.
+export function fromOthers(other) {
+  if (!other || (!other.added?.size && !other.removed?.size)) return Object.assign(() => false, { partial: () => null });
+  // A line of one or two characters (a closing bracket) says nothing about who wrote it.
+  const real = (l) => l.trim().length > 2;
+  const all = (lines, set) => lines.every((l) => !real(l) || set.has(l.trim()));
+  const whole = (rem, add) => (rem.some(real) || add.some(real)) && all(rem, other.removed) && all(add, other.added);
+  // A block that mixes such lines with the person's own: the block with only the other authors'
+  // lines applied (their added lines in, their removed lines out), or null when it holds none.
+  const theirs = (l, set) => real(l) && set.has(l.trim());
+  const partial = (rem, add) => {
+    const keep = add.filter((l) => theirs(l, other.added));
+    if (!keep.length && !rem.some((l) => theirs(l, other.removed))) return null;
+    return [...rem.filter((l) => !theirs(l, other.removed)), ...keep];
+  };
+  return Object.assign(whole, { partial });
+}
+
+// Split an outside change into the blocks nobody typed (`nobody(rem, add)` true) and the rest.
+// Returns {mid, hit, rest}: `mid` is the text with only the nobody-blocks applied. `partial(rem,
+// add)` may give the lines of a mixed block with only the nobody-part applied.
+export function splitOutside(before, after, nobody, partial = null) {
+  const a = splitLines(before);
+  const b = splitLines(after);
+  const { pairs } = diffLines(a, b);
+  const out = [];
+  let pi = 0;
+  let pj = 0;
+  let hit = 0;
+  let rest = 0;
+  for (const [i, j] of [...pairs, [a.length, b.length]]) {
+    if (i > pi || j > pj) {
+      const rem = a.slice(pi, i);
+      const add = b.slice(pj, j);
+      const part = nobody(rem, add) ? null : partial?.(rem, add);
+      if (part) {
+        out.push(...part);
+        hit++;
+        rest++;
+      } else if (nobody(rem, add)) {
+        out.push(...add);
+        hit++;
+      } else {
+        out.push(...rem);
+        rest++;
+      }
+    }
+    if (i < a.length) out.push(a[i]);
+    pi = i + 1;
+    pj = j + 1;
+  }
+  return { mid: out.join('\n'), hit, rest };
+}
+
 function applyEdit(text, oldS, newS, all) {
   if (oldS === '' || oldS == null) return null;
   if (!text.includes(oldS)) return null;
@@ -240,10 +323,23 @@ export class FileTracker {
   // mac: optional function(rawContent) -> salted hash, the same hash the live hook records for the
   // file after each agent write. When set, each AI write step keeps {ref, mac} so finalize can
   // check the version rebuilt from the transcript against what the hook committed live.
-  constructor(absPath, { kind = 'doc', parentContent, mac = null } = {}) {
+  // other: {added, removed} lines that commits by other authors brought into this file.
+  constructor(absPath, { kind = 'doc', parentContent, mac = null, other = null } = {}) {
     this.path = absPath;
     this.kind = kind;
     Object.defineProperty(this, 'mac', { value: mac, enumerable: false });
+    this.other = other ? { added: new Set(other.added), removed: new Set(other.removed) } : null;
+    const others = fromOthers(this.other);
+    Object.defineProperty(this, 'nobody', { value: (rem, add) => (others(rem, add) ? 'other' : formattingOnly(rem, add) ? 'format' : null), enumerable: false });
+    Object.defineProperty(this, 'partial', {
+      value: (rem, add) => {
+        const o = others.partial(rem, add);
+        if (o) return { lines: o, why: 'other' };
+        const f = formattingPartial(rem, add);
+        return f ? { lines: f, why: 'format' } : null;
+      },
+      enumerable: false,
+    });
     this.raw = undefined; // last known raw content (undefined = never seen, null = lost track)
     this.baseline = undefined; // normalized content before the first recorded change
     this.steps = []; // {actor, t, after (normalized), event, outside?}
@@ -280,7 +376,26 @@ export class FileTracker {
     if (k !== n) {
       let actor = this.gapActor();
       if (this.kind === 'commit' && this.steps.length === 0) actor = 'unknown'; // may predate the window
-      this.steps.push({ actor, t, after: n, event, outside: true });
+      // Blocks nobody typed (a formatter's layout, another author's commit) are split off into a
+      // step of their own, credited to nobody; only the rest stays the person's.
+      let whole = true;
+      if (actor === 'person' && k !== null) {
+        const why = new Set();
+        const sp = splitOutside(k, n, (rem, add) => {
+          const w = this.nobody(rem, add);
+          if (w) why.add(w);
+          return !!w;
+        }, (rem, add) => {
+          const part = this.partial(rem, add);
+          if (part) why.add(part.why);
+          return part?.lines;
+        });
+        if (sp.hit) {
+          this.steps.push({ actor: 'unknown', t, after: sp.rest ? sp.mid : n, event, outside: true, nobody: [...why].sort().join('+') });
+          whole = sp.rest > 0;
+        }
+      }
+      if (whole) this.steps.push({ actor, t, after: n, event, outside: true });
     }
     this.raw = rawContent ?? '';
     this.clean();
@@ -474,7 +589,8 @@ export function measureFile(tracker, finalRaw, personPool, { scopeFromParent } =
     drafting,
     editing,
     steps: tracker.steps.length,
-    outsideSteps: tracker.steps.filter((s) => s.outside).map((s) => ({ actor: s.actor, t: s.t })),
+    outsideSteps: tracker.steps.filter((s) => s.outside).map((s) => ({ actor: s.actor, t: s.t, ...(s.nobody ? { nobody: s.nobody } : {}) })),
+    nobody: tracker.steps.reduce((acc, s, idx) => (s.nobody ? { ...acc, [s.nobody]: (acc[s.nobody] || 0) + stepVolumes[idx].unknown } : acc), {}),
     firstVersion: preexisting ? 'pre-existing file' : 'first recorded write',
   };
 }

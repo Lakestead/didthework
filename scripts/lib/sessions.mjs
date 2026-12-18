@@ -204,7 +204,7 @@ function officeTouches(s, absList) {
   for (const r of s.records) {
     if (r.kind !== 'tool_use' || r.name !== 'Bash' || failed.has(r.id)) continue;
     const cmd = String(r.input?.command || '');
-    const st = absList.map((a) => shellTouch(r, a)).find(Boolean);
+    const st = absList.map((a) => shellTouch(r, a)).find((x) => x && !x.broad);
     if (st && (st.write || st.maybe)) out.push(r);
     else if ([...scripts].some((sc) => cmd.includes(sc))) out.push(r);
   }
@@ -233,6 +233,33 @@ export function findDocSessions(docPath) {
     if (touches.length) out.push({ ...summarize(s, touches), ...(office ? { touchIds: touches.map((r) => r.id) } : {}) });
   }
   out.relayPrompts = relayPrompts;
+  if (office && !out.length) return reviewSessions(abs, cands, relayPrompts);
+  return sortByFirst(out);
+}
+
+// An Office file the person wrote and the agent only read or reviewed can be stamped too (decided
+// by Karl Wirth, December 17, 2026): Writing is n/a and the text already in it stays unknown.
+// The sessions are those whose agent read the file: a Read of it, or a shell command that names
+// it (pandoc report.docx -t markdown, a python -c that opens it). Each is marked reviewOnly, and
+// readIds names the calls that read it.
+function reviewSessions(abs, cands, relayPrompts) {
+  const out = [];
+  const base = path.basename(abs);
+  const dir = path.dirname(abs);
+  for (const sf of sessionFilesFor(cands)) {
+    const s = loadSession(sf, { relayPrompts });
+    const failed = new Set(s.records.filter((r) => r.kind === 'tool_result' && r.isError).map((r) => r.id));
+    const hits = s.records.filter((r) => {
+      if (r.kind !== 'tool_use' || failed.has(r.id)) return false;
+      if (r.name === 'Read') return path.resolve(r.cwd || '/', r.input?.file_path || '') === abs;
+      if (r.name !== 'Bash' || typeof r.input?.command !== 'string') return false;
+      const cmd = r.input.command;
+      return cmd.includes(abs) || (cmd.includes(base) && (cmd.includes(dir) || r.cwd === dir));
+    });
+    if (hits.length) out.push({ ...summarize(s, hits), reviewOnly: true, readIds: hits.map((r) => r.id) });
+  }
+  out.relayPrompts = relayPrompts;
+  out.reviewOnly = out.length > 0;
   return sortByFirst(out);
 }
 
@@ -245,7 +272,10 @@ function sortByFirst(list) {
 
 // Sessions with cwd inside `repoRoot`, active between `fromMs` and `toMs`, that changed any of
 // `files` (absolute paths) inside that window, with file tools or shell writes.
-export function findCommitSessions(repoRoot, files, fromMs, toMs) {
+// fileFrom (December 17, 2026): optional Map of absolute path -> start of that file's own window.
+// A change of a file counts from that file's start, so work done before the newest commit of the
+// base branch still counts after a rebase, a squash or a merge of the base into the branch.
+export function findCommitSessions(repoRoot, files, fromMs, toMs, fileFrom = null) {
   const rootReal = realish(repoRoot);
   const inside = (p) => {
     if (!p) return false;
@@ -259,9 +289,16 @@ export function findCommitSessions(repoRoot, files, fromMs, toMs) {
   for (const sf of sessionFilesFor(cands)) {
     const s = loadSession(sf, { relayPrompts });
     if (!s.records.some((r) => inside(r.cwd)) && !inside(s.cwd)) continue;
+    const startOf = (r) => {
+      if (!fileFrom) return fromMs;
+      const p = editedPath(r);
+      const hit = files.filter((f) => (p ? sameFile(p, path.resolve(f)) || sameFile(p, realish(f)) : shellTouch(r, path.resolve(f))?.write || shellTouch(r, realish(f))?.write));
+      const starts = hit.map((f) => fileFrom.get(path.resolve(f))).filter((x) => x !== undefined);
+      return starts.length ? Math.min(...starts) : fromMs;
+    };
     const inWin = (r) => {
       const t = r.t ? Date.parse(r.t) : NaN;
-      return t >= fromMs && t <= toMs;
+      return t >= startOf(r) && t <= toMs;
     };
     const { tool, shell } = producingTouches(s, absList);
     const ok = new Set(absList.flatMap((a) => confirmedShellWrites(s, a, shell.filter((r) => shellTouch(r, a)?.write))));
@@ -531,6 +568,7 @@ export function findConnectorSessions(ref, { maxDepth = 6 } = {}) {
   const invalidating = new Map();
   const loaded = new Map();
   const bySession = new Map();
+  const readsBySession = new Map();
   let relayPrompts = new Set();
   for (let k = 0; k < members.length && k <= maxDepth; k++) {
     const m = members[k];
@@ -550,6 +588,10 @@ export function findConnectorSessions(ref, { maxDepth = 6 } = {}) {
         if (t > m.until) continue;
         if (c.role === 'write' || c.role === 'create' || c.role === 'meta') invalidating.set(r.id, m.id);
         if (c.role === 'read' && res && !resultFailed(res) && isTextRead(r)) reads.set(r.id, m.id);
+        if (c.role === 'read' && k === 0 && res && !resultFailed(res)) {
+          if (!readsBySession.has(sf)) readsBySession.set(sf, []);
+          readsBySession.get(sf).push(r);
+        }
         if ((c.role === 'write' || c.role === 'create') && res && !resultFailed(res)) {
           touches.set(r.id, { member: m.id, role: c.role, source: k > 0 });
           if (!bySession.has(sf)) bySession.set(sf, []);
@@ -565,7 +607,19 @@ export function findConnectorSessions(ref, { maxDepth = 6 } = {}) {
     const sorted = [...new Set(recs)].sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
     out.push(summarize(s, sorted));
   }
+  // No agent call created or changed it, but agents read it: the person wrote it and the agent only
+  // reviewed it (decided by Karl Wirth, December 17, 2026). Those sessions are returned, marked
+  // reviewOnly, so it can be stamped with Writing n/a.
+  let reviewOnly = false;
+  if (!out.length) {
+    for (const [sf, recs] of readsBySession) {
+      const s = loaded.get(sf);
+      const sorted = [...new Set(recs)].sort((x, y) => s.records.indexOf(x) - s.records.indexOf(y));
+      out.push({ ...summarize(s, sorted), reviewOnly: true, readIds: sorted.map((r) => r.id) });
+    }
+    reviewOnly = out.length > 0;
+  }
   out.relayPrompts = relayPrompts;
   const sessions = sortByFirst(out);
-  return { sessions, touches, reads, invalidating, members };
+  return { sessions, touches, reads, invalidating, members, reviewOnly };
 }

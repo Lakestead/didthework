@@ -48,7 +48,7 @@ test('shell: read-only commands write nothing', () => {
   assert.deepEqual(shellWrites("sed -i '' 's/a/b/' plan.md", '/w/docs').writes.map((w) => w.path), ['/w/docs/plan.md']);
   assert.deepEqual(shellWrites('cp /tmp/new.md plan.md', '/w/docs').writes.map((w) => w.path), ['/w/docs/plan.md']);
   // a script we cannot read is opaque, never a write of a named file
-  assert.deepEqual(shellWrites('python3 tool.py plan.md', '/w/docs'), { writes: [], opaque: true });
+  assert.deepEqual(shellWrites('python3 tool.py plan.md', '/w/docs'), { writes: [], opaque: true, broad: false });
 });
 
 // ---------- fixture project ----------

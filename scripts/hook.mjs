@@ -4,6 +4,8 @@
 // in Claude Code, apply_patch in Codex, write and search_replace in Grok Build, and on connector
 // (MCP) tools in Claude Code). Records a salted hash of each event in a hash chain under
 // $DTW_HOME/live/ and hands sending to a detached background process.
+// On Bash (PostToolUse) it records nothing in the chain: it keeps a local snapshot of the text of
+// Office files the command wrote or showed changed (officesnap.mjs).
 //
 // Rules: print nothing (UserPromptSubmit stdout would reach the model), never block, always exit 0,
 // do nothing at all when the person is not registered or has turned recording off.
@@ -18,6 +20,7 @@ import {
 } from './lib/live.mjs';
 import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/codex.mjs';
 import { GROK_FILE_TOOLS } from './lib/grok.mjs';
+import { snapshotAfterShell, snapDir } from './lib/officesnap.mjs';
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...GROK_FILE_TOOLS]);
 const SENDER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'live-send.mjs');
@@ -143,8 +146,18 @@ export async function handle(raw) {
   if (input.hook_event_name === 'SessionStart') {
     try {
       pruneVersions();
+      pruneVersions(Date.now(), snapDir());
     } catch {
       // never fail the session
+    }
+  }
+  // Office files a shell command wrote or showed changed: their text is kept on this machine
+  // (officesnap.mjs, December 17, 2026). Nothing about it is recorded in the live chain.
+  if (input.hook_event_name === 'PostToolUse' && input.tool_name === 'Bash') {
+    try {
+      return snapshotAfterShell(input).length ? 'office' : 'ignored';
+    } catch {
+      return 'ignored';
     }
   }
   let evs;

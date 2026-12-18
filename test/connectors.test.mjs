@@ -285,7 +285,7 @@ test('connector: prepare needs the exported text for an app whose versions canno
   const { root, projects } = gdocSetup();
   withEnv({ DTW_CLAUDE_PROJECTS: projects, DTW_CODEX_SESSIONS: path.join(root, 'codex'), DTW_HOME: path.join(root, 'home') }, () => {
     assert.throws(() => prepare({ app: DOC, appType: 'gdoc' }), /--text <file>/);
-    assert.throws(() => prepare({ app: '1ZzZzZzZzZzZzZzZzZzZzZzZzZzZzZz', appType: 'gdoc', textFile: 'x' }), /no Claude Code or Codex session created or changed this Google Doc/);
+    assert.throws(() => prepare({ app: '1ZzZzZzZzZzZzZzZzZzZzZzZzZzZzZz', appType: 'gdoc', textFile: 'x' }), /no Claude Code or Codex session created, changed or read this Google Doc/);
   });
 });
 

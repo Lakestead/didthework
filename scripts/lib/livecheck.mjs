@@ -33,6 +33,7 @@ import { readLog, readGaps, checkChain, getSalt, sessionKey, contentHash, person
 // session failed, and where, is kept in `detail`, for the printed report and the local record.
 export const LIVE_REASONS = {
   noRecording: 'No live recording on this machine.',
+  review: 'Evidence came from review comments, which the live record does not cover.',
   noSession: 'No producing session.',
   noLog: 'A session has no live record.',
   unreadable: 'A live record is unreadable.',

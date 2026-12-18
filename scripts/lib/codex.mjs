@@ -497,10 +497,11 @@ export function saveVersion(sessionId, ref, data) {
 // run folders and at session start, so it never throws and looks at each folder only once.
 export const VERSIONS_KEEP_DAYS = 90;
 
-export function pruneVersions(now = Date.now()) {
+// `root` is another folder of per-session copies kept the same way (Office snapshots,
+// officesnap.mjs, December 17, 2026).
+export function pruneVersions(now = Date.now(), root = versionsDir()) {
   let removed = 0;
   try {
-    const root = versionsDir();
     const cutoff = now - VERSIONS_KEEP_DAYS * 86400_000;
     for (const name of fs.readdirSync(root)) {
       try {

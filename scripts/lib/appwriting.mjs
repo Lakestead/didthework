@@ -186,6 +186,28 @@ export function attributeApp({ finalText, inserts = [], persons = [], handAdds =
   return { drafting, traced, total, measured, reason };
 }
 
+// A connector write that carries the whole document (an upload of its full text, the usual way to
+// change a Word file in OneDrive or SharePoint) repeats the text the agent had just read. Only the
+// tokens it added beyond the agent's latest read before it count as the agent's; text that was
+// already in the document stays as the rest of the record shows it, or unknown (decided by Karl
+// Wirth, December 17, 2026). A write counts as a whole-document write when at least
+// WHOLE_DOC_SHARE of its NGRAM-word runs were in that read; any other write (an insert, a
+// replacement) is the agent's in full, as before.
+export const WHOLE_DOC_SHARE = 0.5;
+export function ownInsert(readText, s) {
+  if (typeof readText !== 'string' || !readText) return [s];
+  const st = lower(tokenize(String(s)));
+  if (st.length < NGRAM) return [s];
+  const rt = lower(tokenize(readText));
+  const grams = new Set();
+  for (let i = 0; i + NGRAM <= rt.length; i++) grams.add(gramKey(rt, i, NGRAM));
+  let hit = 0;
+  const n = st.length - NGRAM + 1;
+  for (let i = 0; i < n; i++) if (grams.has(gramKey(st, i, NGRAM))) hit++;
+  if (hit < WHOLE_DOC_SHARE * n) return [s];
+  return addedTokens(readText, String(s));
+}
+
 // The strings an agent call carried into the artifact: every string in its input except ids,
 // metadata (name, folder, sharing) and the text it looked for or replaced (find_text, old_text,
 // search, match), which is already in the document.

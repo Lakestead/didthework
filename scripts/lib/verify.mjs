@@ -20,14 +20,17 @@ export function canon(s) {
 // removed, and form answers also show the AI's options the person picked; `said` (hand edits) and
 // `typed` (form answers) hold only what the person wrote.
 function own(ev) {
-  if (ev?.kind === 'person_edit') return canon(ev.said);
+  if (ev?.kind === 'person_edit' || ev?.kind === 'person_review' || ev?.kind === 'person_comment') return canon(ev.said);
   if (ev?.kind === 'person_form') return canon(ev.typed);
   return canon(ev?.text);
 }
 
 // Where a quote from this event may come from: anywhere in its text, except a hand edit, where it
 // must be in the lines the person wrote.
-const quotable = (ev) => (ev?.kind === 'person_edit' ? canon(ev.said) : canon(ev?.text));
+// A comment in the document (PERSON COMMENT, December 17, 2026) is quoted from its own text too.
+const quotable = (ev) => (ev?.kind === 'person_edit' || ev?.kind === 'person_review' || ev?.kind === 'person_comment' ? canon(ev.said) : canon(ev?.text));
+// Person events that are not messages, so never rounds: hand edits, review comments and comments in the document.
+const NOT_MESSAGE = new Set(['person_edit', 'person_review', 'person_comment']);
 
 function speakerOf(ev) {
   if (!ev) return null;
@@ -51,6 +54,8 @@ export function verifyOutput(output, events) {
     const w = Number(it.weight);
     if (!Number.isInteger(w) || w < 1 || w > 3) why.push('weight must be 1, 2 or 3');
     if (!ev) why.push(`event E${it.event} does not exist`);
+    // A review comment is written after the work, on GitHub: evidence of understanding only.
+    else if (ev.kind === 'person_review') why.push(`E${event} is a review comment; it counts toward understanding only`);
     const q = canon(it.quote);
     if (!q) why.push('no quote');
     if (ev && q) {
@@ -90,7 +95,7 @@ export function verifyOutput(output, events) {
   for (const raw of output?.rounds || []) {
     const event = Number(String(raw.event ?? '').replace(/^E/i, ''));
     const ev = byN.get(event);
-    if (!ev || ev.who !== 'person' || ev.kind === 'person_edit') {
+    if (!ev || ev.who !== 'person' || NOT_MESSAGE.has(ev.kind)) {
       roundProblems.push({ round: raw, reason: `E${raw.event} is not a person message` });
       continue;
     }
@@ -115,7 +120,7 @@ export function confirmRounds(rounds, events) {
     if (ev?.related) changed = !!r.key;
     else {
       const same = (e) => e.session === ev?.session;
-      const next = events.find((e) => e.n > r.event && e.who === 'person' && e.kind !== 'person_edit' && same(e))?.n ?? Infinity;
+      const next = events.find((e) => e.n > r.event && e.who === 'person' && !NOT_MESSAGE.has(e.kind) && same(e))?.n ?? Infinity;
       changed = events.some((e) => e.n > r.event && e.n < next && same(e) && e.kind === 'ai_edit' && !/\(failed\)$/.test(e.text));
     }
     detail.push({ event: r.event, type: r.type, key: r.key, confirmed: changed, related: !!ev?.related });
@@ -277,7 +282,7 @@ export function verifyUnderstanding(output, events, verified) {
     }
     // One chat message cannot cover the whole work. A form or a hand edit holds many separate
     // answers or changes, each quoted on its own, so the limit does not apply to them.
-    if (!why.length && raw.kind !== 'origin' && ev?.kind === 'person') {
+    if (!why.length && raw.kind !== 'origin' && (ev?.kind === 'person' || ev?.kind === 'person_review' || ev?.kind === 'person_comment')) {
       const seen = perEvent.get(event) || new Set();
       if (!seen.has(claim) && seen.size >= MAX_CLAIMS_PER_MESSAGE) why.push(`E${event} already supports ${MAX_CLAIMS_PER_MESSAGE} claims; one message cannot cover more`);
       else perEvent.set(event, seen.add(claim));

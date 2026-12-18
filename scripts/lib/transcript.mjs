@@ -278,7 +278,8 @@ const shellCache = new Map();
 export function shellTouch(rec, absPath) {
   if (rec.kind !== 'tool_use' || rec.name !== 'Bash') return null;
   const cmd = rec.input?.command;
-  if (typeof cmd !== 'string' || !cmd.includes(path.basename(absPath))) return null;
+  if (typeof cmd !== 'string') return null;
+  const named = cmd.includes(path.basename(absPath));
   const key = (rec.cwd || '') + '\0' + cmd;
   let r = shellCache.get(key);
   if (!r) {
@@ -286,9 +287,14 @@ export function shellTouch(rec, absPath) {
     if (shellCache.size > 5000) shellCache.clear();
     shellCache.set(key, r);
   }
-  const w = r.writes.filter((x) => x.path === absPath);
-  if (w.length) return { write: w[w.length - 1], maybe: false };
-  if (r.opaque) return { write: null, maybe: true };
+  if (named) {
+    const w = r.writes.filter((x) => x.path === absPath);
+    if (w.length) return { write: w[w.length - 1], maybe: false };
+    if (r.opaque) return { write: null, maybe: true };
+  }
+  // A command that may rewrite any file in the tree (a formatter, a git operation, a commit that
+  // runs hooks) counts for every file, named or not (December 17, 2026).
+  if (r.broad) return { write: null, maybe: true, broad: true };
   return null;
 }
 

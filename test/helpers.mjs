@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 export const FIX = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures');
 
@@ -113,4 +114,47 @@ export function signedMark({ origin = 'https://didthework.com', id, kind = 'doc'
     },
     badge_svg: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="28"></svg>',
   };
+}
+
+// A minimal ZIP writer (deflated entries) for Office fixtures: entries maps a name to its text.
+export function zipEntries(entries) {
+  const locals = [];
+  const centrals = [];
+  let off = 0;
+  for (const [name, text] of Object.entries(entries)) {
+    const data = Buffer.from(text, 'utf8');
+    const comp = zlib.deflateRawSync(data);
+    const nm = Buffer.from(name, 'utf8');
+    const crc = zlib.crc32(data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt16LE(nm.length, 26);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(8, 10);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(comp.length, 20);
+    ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt16LE(nm.length, 28);
+    ch.writeUInt32LE(off, 42);
+    locals.push(lh, nm, comp);
+    centrals.push(ch, nm);
+    off += 30 + nm.length + comp.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  const n = Object.keys(entries).length;
+  end.writeUInt16LE(n, 8);
+  end.writeUInt16LE(n, 10);
+  end.writeUInt32LE(cd.length, 12);
+  end.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cd, end]);
 }
