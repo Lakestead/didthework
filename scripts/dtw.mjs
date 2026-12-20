@@ -33,6 +33,7 @@
 //   dtw summary <run-id> <file>     optional: the person's own summary, judged per key claim
 //   dtw live [on|off|flush]
 //   dtw nudge [on|off]
+//   dtw checkpoints [on|off|purge]
 //   dtw status
 //   dtw setup                        what is left to set up on this computer, with the exact commands
 //   dtw help [--codex]               how to use didthework, in plain words
@@ -73,12 +74,12 @@ import { EDITING_FLOOR, computeScores, scaleMeasures, understandingScore, hashAr
 import { checkLive, LIVE_REASONS } from './lib/livecheck.mjs';
 import { attributeSheet } from './lib/sheetwriting.mjs';
 import { attributeApp, addedTokens, typedInTime, wordCount, dropSlideHeads } from './lib/appwriting.mjs';
-import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId, readConfigQuiet } from './lib/live.mjs';
+import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId, readConfigQuiet, sessionKey, checkChain } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
-import { pruneVersions } from './lib/codex.mjs';
+import { pruneVersions, OFFICE_KEEP_DAYS } from './lib/codex.mjs';
 import { snapDir, loadSnapshots } from './lib/officesnap.mjs';
-import { checkpointDir, loadCheckpoints, checkpointRecords, handTouches } from './lib/checkpoint.mjs';
+import { loadCheckpoints, checkpointRecords, handTouches, pruneCheckpoints, purgeCheckpoints, checkpointStats, CP_KEEP_DAYS } from './lib/checkpoint.mjs';
 import { gitRootFor } from './lib/filecopies.mjs';
 import * as G from './lib/git.mjs';
 import { trendsPage } from './lib/trends.mjs';
@@ -130,10 +131,10 @@ const WORK_KEEP_DAYS = 7;
 // Evidence packages hold conversation excerpts. A saved stamp's package is deleted at once; one never
 // saved is deleted after a week (November 28, 2026, Karl Wirth: the Mac is now the vault).
 function pruneWork() {
-  // The copies of files Codex edited (live/files) go after 90 days (December 7, 2026).
+  // The copies of files an agent edited (live/files) go after 7 days (December 20, 2026).
   pruneVersions();
-  pruneVersions(Date.now(), snapDir());
-  pruneVersions(Date.now(), checkpointDir());
+  pruneVersions(Date.now(), snapDir(), OFFICE_KEEP_DAYS);
+  pruneCheckpoints();
   const root = path.join(dtwHome(), 'work');
   let names = [];
   try {
@@ -234,14 +235,32 @@ function fileWindows(root, base, files, baseTime, to) {
 
 // Working-tree checkpoints for a commit or pull request (checkpoint.mjs). `find` gives the hand
 // changes that make a session count; `merge` adds the checkpoints to the found sessions' records.
-function checkpointsFor(root, files, fileFrom, earliest, to) {
+// revs: the commits that hold the stamped text and the text before it. Their lines, and the file
+// as it is on disk, are what a checkpoint's fingerprint is rebuilt from (checkpoint.mjs).
+function checkpointsFor(root, files, fileFrom, earliest, to, revs = []) {
   const known = new Map();
   const showFile = (rev, abs) => {
     if (!known.has(rev)) known.set(rev, G.git(root, ['cat-file', '-e', `${rev}^{commit}`], { allowFail: true }) !== null);
     return known.get(rev) ? G.showFile(root, rev, abs) : undefined;
   };
-  const all = loadCheckpoints(root, earliest);
-  const records = (sessions) => checkpointRecords(all, files, { fileFrom, toMs: to, sessions, showFile });
+  // Only checkpoints the session's live chain vouches for are read (checkpoint.mjs manifestHash).
+  const vouch = (sid) => {
+    const log = readLog(sid);
+    const key = sessionKey(sid);
+    if (!key || !log.length || !checkChain(log).ok) return null;
+    return { key, refs: new Set(log.filter((r) => (r.type === 'prompt' || r.type === 'response') && r.ref).map((r) => r.ref)) };
+  };
+  const all = loadCheckpoints(root, earliest, { vouch });
+  const knownTexts = (abs) => {
+    const out = [...revs, 'HEAD'].filter(Boolean).map((rev) => showFile(rev, abs));
+    try {
+      out.push(fs.readFileSync(abs, 'utf8'));
+    } catch {
+      // not on disk now
+    }
+    return out;
+  };
+  const records = (sessions) => checkpointRecords(all, files, { fileFrom, toMs: to, sessions, showFile, known: knownTexts });
   return {
     hand: all.size ? handTouches(records([])) : null,
     merge(sessions) {
@@ -555,7 +574,7 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     const fork = commits[0]?.parents[0] || mb;
     const baseTime = Math.min(G.commitInfo(root, mb).time, G.commitInfo(root, fork).time);
     const { fileFrom, from: earliest } = fileWindows(root, fork, files, baseTime, to);
-    const cps = checkpointsFor(root, files, fileFrom, earliest, to);
+    const cps = checkpointsFor(root, files, fileFrom, earliest, to, [headSha, fork, mb]);
     sessions = findCommitSessions(root, files, earliest, to, fileFrom, cps.hand);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of this ${pr ? 'pull request' : 'range'} while it was being written`);
     cps.merge(sessions);
@@ -614,7 +633,7 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     const files = G.changedFiles(root, sha);
     const baseTime = parent ? G.commitInfo(root, parent).time : 0;
     const { fileFrom, from: earliest } = fileWindows(root, parent, files, baseTime, to);
-    const cps = checkpointsFor(root, files, fileFrom, earliest, to);
+    const cps = checkpointsFor(root, files, fileFrom, earliest, to, [sha, parent]);
     sessions = findCommitSessions(root, files, earliest, to, fileFrom, cps.hand);
     if (!sessions.length) throw new Error(`no Claude Code or Codex session in ${root} touched the files of ${sha.slice(0, 10)} between the previous commit and this one`);
     cps.merge(sessions);
@@ -1009,7 +1028,7 @@ function report(res, line) {
     // n/a Building score can be read.
     const u = res.unknown;
     if (u.drafting > 0) out.push(`No record: ${u.drafting} characters this ${mf.source ? 'pull request' : 'commit'} adds have no agent record (typed before the agent touched the file, or in a file no session wrote, and not seen to change between two turns). They are credited to nobody, and nothing shows who typed them.`);
-    if (res.checkpoint) out.push(`Typed between turns: ${res.checkpoint} characters changed between the agent's stop and your next message, with no agent tool running. They are credited to you from the working-tree checkpoints kept on this machine.`);
+    if (res.checkpoint) out.push(`Typed between turns: ${res.checkpoint} characters changed between the agent's stop and your next message, with no agent tool running. They are credited to you from the working-tree checkpoints kept on this machine, which hold fingerprints of the files and no text. The record cannot tell typing from pasting.`);
     if (res.nobody?.format) out.push(`Formatting: ${res.nobody.format} characters of quote, comma, semicolon and bracket changes made outside the agent are credited to nobody (a formatter or a pre-commit hook makes such changes).`);
     const a = mf.authors;
     if (a?.others?.length) out.push(`Other authors: ${a.others.length} of ${a.commits} commits are credited to nobody (${a.others.slice(0, 6).map((c) => `${c.sha.slice(0, 7)} ${c.why}`).join('; ')}${a.others.length > 6 ? '; …' : ''}).`);
@@ -1482,6 +1501,29 @@ async function sign(id, flags) {
   process.stdout.write(`Not signed yet. When you have signed, run: dtw line ${id}\n`);
 }
 
+// dtw checkpoints [on|off|purge]: the working-tree checkpoints (checkpoint.mjs). `off` stops the
+// hook taking them, `purge` deletes every copy in every repository on this computer.
+function checkpoints(sub) {
+  const cfg = readConfig();
+  if (sub === 'off' || sub === 'on') {
+    if (!cfg) die('not registered. Run: dtw register <handle>');
+    writeConfig({ ...cfg, checkpoints: sub === 'on' });
+    process.stdout.write(sub === 'on' ? 'Checkpoints on.\n' : 'Checkpoints off. Code you type between turns is credited to nobody from now on. Fingerprints already kept stay until they expire; delete them with: dtw checkpoints purge\n');
+    return;
+  }
+  if (sub === 'purge') {
+    const n = purgeCheckpoints();
+    process.stdout.write(`Deleted the checkpoint fingerprints in ${n} ${n === 1 ? 'repository' : 'repositories'}.\n`);
+    return;
+  }
+  if (sub) die('usage: dtw checkpoints [on | off | purge]');
+  const stats = checkpointStats();
+  process.stdout.write(`Checkpoints: ${cfg?.token ? (cfg.checkpoints === false ? 'off' : 'on') : 'off until you register'}. Only fingerprints of changed files are kept (keyed hashes, no text), inside each repository's .git folder for ${CP_KEEP_DAYS} days.\n`);
+  for (const s of stats) process.stdout.write(`  ${path.dirname(path.dirname(s.store))}: ${s.sessions} ${s.sessions === 1 ? 'session' : 'sessions'}, ${(s.bytes / 1024 / 1024).toFixed(1)} MB\n`);
+  if (!stats.length) process.stdout.write('  None are kept right now.\n');
+  process.stdout.write('usage: dtw checkpoints on | off | purge\n');
+}
+
 async function live(sub) {
   const cfg = readConfig();
   if (sub === 'off' || sub === 'on') {
@@ -1921,6 +1963,7 @@ async function main() {
       summary(pos[0], pos[1]);
     } else if (cmd === 'live') await live(pos[0]);
     else if (cmd === 'nudge') await nudge(pos[0]);
+    else if (cmd === 'checkpoints') checkpoints(pos[0]);
     else if (cmd === 'open') await open();
     else if (cmd === 'check') await check(pos);
     else if (cmd === 'rotate') await rotate();

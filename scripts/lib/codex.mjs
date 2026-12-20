@@ -491,18 +491,20 @@ export function saveVersion(sessionId, ref, data) {
   }
 }
 
-// The copies are deleted 90 days after a session's last edit (December 7, 2026, Karl Wirth): they
-// hold the full text of every file Codex edited, and a stamp of that work is made within days.
+// The copies are deleted 7 days after a session's last edit (December 20, 2026, Karl Wirth; 90
+// days from December 7): they hold the full text of every file an agent edited, and a stamp of
+// that work is made within days.
 // A session's folder goes as a whole once its newest file is that old. Called when dtw prunes old
 // run folders and at session start, so it never throws and looks at each folder only once.
-export const VERSIONS_KEEP_DAYS = 90;
+export const VERSIONS_KEEP_DAYS = 7;
+export const OFFICE_KEEP_DAYS = 90;
 
 // `root` is another folder of per-session copies kept the same way (Office snapshots,
 // officesnap.mjs, December 17, 2026).
-export function pruneVersions(now = Date.now(), root = versionsDir()) {
+export function pruneVersions(now = Date.now(), root = versionsDir(), days = VERSIONS_KEEP_DAYS) {
   let removed = 0;
   try {
-    const cutoff = now - VERSIONS_KEEP_DAYS * 86400_000;
+    const cutoff = now - days * 86400_000;
     for (const name of fs.readdirSync(root)) {
       try {
         const dir = path.join(root, name);

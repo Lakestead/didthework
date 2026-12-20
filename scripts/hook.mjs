@@ -6,8 +6,9 @@
 // $DTW_HOME/live/ and hands sending to a detached background process.
 // On Bash (PostToolUse) it records nothing in the chain: it keeps a local snapshot of the text of
 // Office files the command wrote or showed changed (officesnap.mjs).
-// At UserPromptSubmit and Stop it also takes a working-tree checkpoint (checkpoint.mjs): a local
-// copy of each changed file of the git working tree, which never leaves the machine.
+// At UserPromptSubmit and Stop it also takes a working-tree checkpoint (checkpoint.mjs): a copy of
+// each changed file of the git working tree, kept inside the repository's own git folder. A keyed
+// hash of what the checkpoint lists is the `ref` of the prompt or response record written then.
 //
 // Rules: print nothing (UserPromptSubmit stdout would reach the model), never block, always exit 0,
 // do nothing at all when the person is not registered or has turned recording off.
@@ -20,10 +21,10 @@ import { sessionNote } from './lib/onboard.mjs';
 import {
   liveEnabled, readConfigQuiet, recordingKey, contentHash, promptCanon, responseCanon, toolCanon, isConnectorTool, appendRecord, readSent, readHead, spawnSender, noteGap, SESSION_ID_RE, MAX_FILE_BYTES,
 } from './lib/live.mjs';
-import { patchFileRefs, saveVersion, insideFolder, pruneVersions } from './lib/codex.mjs';
+import { patchFileRefs, saveVersion, insideFolder, pruneVersions, OFFICE_KEEP_DAYS } from './lib/codex.mjs';
 import { GROK_FILE_TOOLS } from './lib/grok.mjs';
 import { snapshotAfterShell, snapDir } from './lib/officesnap.mjs';
-import { takeCheckpoint, checkpointDir } from './lib/checkpoint.mjs';
+import { takeCheckpoint, pruneCheckpoints } from './lib/checkpoint.mjs';
 import { keepEditCopy, rememberPath, copyTurn } from './lib/filecopies.mjs';
 
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', ...GROK_FILE_TOOLS]);
@@ -155,6 +156,7 @@ export function eventsFor(input, salt) {
 
 export async function handle(raw) {
   const cfg = readConfigQuiet();
+  let cp = null;
   if (!liveEnabled(cfg)) return 'off';
   let input;
   try {
@@ -169,8 +171,8 @@ export async function handle(raw) {
   if (input.hook_event_name === 'SessionStart') {
     try {
       pruneVersions();
-      pruneVersions(Date.now(), snapDir());
-      pruneVersions(Date.now(), checkpointDir());
+      pruneVersions(Date.now(), snapDir(), OFFICE_KEEP_DAYS);
+      pruneCheckpoints();
     } catch {
       // never fail the session
     }
@@ -181,9 +183,12 @@ export async function handle(raw) {
   // taken before the event is recorded, so a prompt's copies are done before the agent can write
   // anything. Kept on this machine only.
   if (input.hook_event_name === 'UserPromptSubmit' || input.hook_event_name === 'Stop') {
-    let cp = null;
     try {
-      if (process.env.DTW_CHECKPOINTS !== '0') cp = takeCheckpoint(input);
+      // `dtw checkpoints off` (or DTW_CHECKPOINTS=0) turns them off. The checkpoint gives up after
+      // 1.5 seconds, so the chain record below is always written.
+      // Grok Build's second Stop at shutdown writes no chain record, so it takes no checkpoint.
+      const shutdown = input.hook_event_name === 'Stop' && typeof input.last_assistant_message !== 'string' && input.reason === 'shutdown';
+      if (!shutdown && process.env.DTW_CHECKPOINTS !== '0' && cfg.checkpoints !== false) cp = takeCheckpoint(input, Date.now(), { key: recordingKey(sid) });
     } catch {
       // never fail the session
     }
@@ -212,6 +217,9 @@ export async function handle(raw) {
     return 'gap';
   }
   if (!evs.length) return 'ignored';
+  // The checkpoint taken at this prompt or reply is tied to the chain: its keyed hash is the
+  // record's ref (checkpoint.mjs manifestHash), so it cannot be added or changed afterwards.
+  if (cp?.mh && evs.length === 1 && (evs[0].type === 'prompt' || evs[0].type === 'response') && !evs[0].ref) evs[0].ref = cp.mh;
   for (const ev of evs) if (!appendRecord(sid, ev)) return 'gap';
   if (process.env.DTW_LIVE_NO_SEND !== '1' && readSent(sid) < readHead(sid).seq) await spawnSender(SENDER);
   return 'recorded';

@@ -8,7 +8,8 @@ import { tmpdir } from './helpers.mjs';
 import { handle } from '../scripts/hook.mjs';
 import { versionsDir, pruneVersions } from '../scripts/lib/codex.mjs';
 import { contentBefore, copyTurn, turnSnapshots, rememberPath, keepEditCopy, gitRootFor } from '../scripts/lib/filecopies.mjs';
-import { takeCheckpoint, checkpointDir, loadCheckpoints } from '../scripts/lib/checkpoint.mjs';
+import { checkpointStore, loadCheckpoints } from '../scripts/lib/checkpoint.mjs';
+import { chainedCheckpoint } from './helpers.mjs';
 import { execFileSync } from 'node:child_process';
 
 const SID = 'sess-cc-1';
@@ -272,14 +273,14 @@ test('B: each round of hand edits between prompts is seen, not only the net chan
   assert.ok(withCopies > without + 100, `both rounds: ${withCopies}`);
 }));
 
-test('copies of a session are deleted with its folder after 90 days, paths list included', withEnv(async ({ work, doc }) => {
+test('copies of a session are deleted with its folder after 7 days, paths list included', withEnv(async ({ work, doc }) => {
   fs.writeFileSync(doc, V1);
   await hook({ cwd: work, hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: doc, content: V1 }, tool_use_id: 'toolu_w1' });
   fs.writeFileSync(doc, HAND);
   copyTurn({ session_id: SID, cwd: work, hook_event_name: 'Stop' });
   const dir = path.join(versionsDir(), SID);
   assert.equal(pruneVersions(), 0, 'recent copies stay');
-  const old = new Date(Date.now() - 91 * 86400_000);
+  const old = new Date(Date.now() - 8 * 86400_000);
   const touch = (p) => {
     for (const n of fs.statSync(p).isDirectory() ? fs.readdirSync(p) : []) touch(path.join(p, n));
     fs.utimesSync(p, old, old);
@@ -342,7 +343,7 @@ test('turn and edit copies skip names that look like secrets, and binary files',
 async function gitRoundsSession({ work, doc }) {
   gitInit(work);
   const tx = transcript(work);
-  const cpAt = (ev) => takeCheckpoint({ session_id: SID, cwd: work, hook_event_name: ev }, tx.now() + 500);
+  const cpAt = (ev) => chainedCheckpoint({ session_id: SID, cwd: work, hook_event_name: ev }, tx.now() + 500);
   cpAt('UserPromptSubmit');
   tx.person('write a plan');
   fs.writeFileSync(doc, V1);
@@ -367,7 +368,7 @@ test('doc in git: each round of hand edits is seen through the checkpoints', wit
   assert.ok(withCps.res.payload.measures.editing.person > 100, `both rounds: ${withCps.res.payload.measures.editing.person}`);
   assert.equal(withCps.res.unknown.editing, 0);
   assert.equal(withCps.edits.length, 2);
-  fs.rmSync(path.join(checkpointDir(), SID), { recursive: true });
+  fs.rmSync(path.join(checkpointStore(ctx.work).store, SID), { recursive: true });
   const without = (await stamp(ctx.doc)).res.payload.measures.editing.person;
   assert.ok(without > 0 && without < 20, `net change only: ${without}`);
 }));

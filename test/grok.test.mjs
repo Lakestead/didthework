@@ -145,3 +145,33 @@ test('grok: the live hook records Grok file tools, keeps a copy, and skips the s
   assert.deepEqual(edit.result, { originalFile: 'step one\n' });
   assert.ok(L.readHead(SID).seq >= 1);
 }));
+
+// Working-tree checkpoints in Grok Build (plugin 0.28.0). Grok's second Stop at shutdown writes no
+// chain record and takes no checkpoint, so it does not come between a reply and the next message.
+test('grok: code typed between turns is the person\'s, and the shutdown Stop takes no checkpoint', withEnv(async (home) => {
+  const { gitRepo, typedCredit, TYPED } = await import('./helpers.mjs');
+  const { checkpointStore } = await import('../scripts/lib/checkpoint.mjs');
+  const cwd = path.join(home, 'work');
+  const repo = gitRepo(cwd);
+  const doc = path.join(cwd, 'plan.md');
+  const hook = (o) => handle(JSON.stringify({ session_id: SID, cwd, ...o }));
+  await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'Write plan.md with our launch steps.' });
+  fs.writeFileSync(doc, 'step one\n');
+  await hook({ hook_event_name: 'PostToolUse', tool_name: 'write', tool_use_id: 'call-a-0', tool_input: { file_path: doc, content: 'step one\n' } });
+  await hook({ hook_event_name: 'Stop', reason: 'end_turn', last_assistant_message: "I'll write the plan.\n\ndone" });
+  await hook({ hook_event_name: 'Stop', reason: 'shutdown' });
+  fs.writeFileSync(path.join(cwd, 'double.js'), TYPED);
+  await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'commit it' });
+  const dir = path.join(checkpointStore(cwd).store, SID);
+  assert.equal(fs.readdirSync(dir).filter((e) => /^\d+\.json$/.test(e)).length, 3, 'prompt, reply, prompt');
+  writeSession(process.env.DTW_GROK_SESSIONS, cwd, SID, [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Write plan.md with our launch steps.' }, _meta: { modelId: 'grok-4.7', promptIndex: 0 } },
+    { sessionUpdate: 'tool_call', toolCallId: 'call-a-0', title: 'write', rawInput: { file_path: doc, content: 'step one\n' }, _meta: { 'x.ai/tool': { name: 'write' } } },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'call-a-0', status: 'completed', content: [{ type: 'diff', path: doc, oldText: '', newText: 'step one\n' }], rawOutput: { type: 'SearchReplace' } },
+    { sessionUpdate: 'turn_completed', usage: { modelUsage: { 'grok-4.7': {} } } },
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'commit it' }, _meta: { modelId: 'grok-4.7', promptIndex: 1 } },
+  ], (Date.now() - 60_000) * 1000);
+  repo.commitAll();
+  const got = await typedCredit(cwd, 'double.js');
+  assert.ok(got.person > 20, `typed code is the person's: ${got.person}`);
+}));

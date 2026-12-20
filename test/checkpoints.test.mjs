@@ -7,9 +7,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from './helpers.mjs';
+import zlib from 'node:zlib';
+import { tmpdir, chainedCheckpoint } from './helpers.mjs';
 import { prepare, computeRun } from '../scripts/dtw.mjs';
-import { takeCheckpoint, checkpointDir, loadCheckpoints, CP_MAX_BYTES } from '../scripts/lib/checkpoint.mjs';
+import { takeCheckpoint, checkpointStore, legacyCheckpointDir, loadCheckpoints, pruneStore, pruneCheckpoints, purgeCheckpoints, checkpointStats, manifestHash, segmentsOf, CP_MAX_BYTES, CP_KEEP_DAYS } from '../scripts/lib/checkpoint.mjs';
+const storeOf = (repo) => checkpointStore(repo).store;
 
 process.env.DTW_GH = '0'; // never call the GitHub CLI from tests
 
@@ -59,7 +61,7 @@ function sess(repo, id) {
     },
   };
 }
-const cp = (repo, id, ev, t) => takeCheckpoint({ hook_event_name: ev === 'stop' ? 'Stop' : 'UserPromptSubmit', session_id: id, cwd: repo }, Date.parse(t));
+const cp = (repo, id, ev, t) => chainedCheckpoint({ hook_event_name: ev === 'stop' ? 'Stop' : 'UserPromptSubmit', session_id: id, cwd: repo }, Date.parse(t));
 const EMPTY = { items: [], rounds: [], key_claims: [], understanding: [] };
 function run(args) {
   const { manifest, dir } = prepare(args);
@@ -85,10 +87,16 @@ test('hook: a checkpoint lists the changed files, copies each once and leaves se
   const a = cp(repo, 'h1', 'stop', T(1));
   assert.deepEqual(Object.keys(a.files).sort(), ['base.js', 'new.js']);
   assert.deepEqual([...a.skipped].sort(), ['.env', 'big.txt', 'pic.bin']);
-  const dir = path.join(checkpointDir(), 'h1');
-  assert.equal(fs.readFileSync(path.join(dir, `b-${a.files['new.js']}`), 'utf8'), AI);
-  assert.equal(fs.statSync(path.join(dir, `b-${a.files['new.js']}`)).mode & 0o777, 0o600);
-  assert.equal(fs.readdirSync(dir).filter((e) => e.startsWith('b-')).length, 2);
+  // the fingerprints are inside the repository's own git folder
+  const dir = path.join(storeOf(repo), 'h1');
+  assert.ok(dir.startsWith(path.join(fs.realpathSync(repo), '.git', 'didthework')) || dir.startsWith(path.join(repo, '.git', 'didthework')));
+  // only a fingerprint is kept: 1 byte, then 12 bytes for each piece of a line, and no text of the file
+  const fpFile = path.join(dir, `f-${a.files['new.js']}`);
+  assert.equal(fs.statSync(fpFile).size, 1 + 12 * AI.trimEnd().split('\n').flatMap(segmentsOf).length);
+  assert.equal(fs.statSync(fpFile).mode & 0o777, 0o600);
+  for (const e of fs.readdirSync(dir)) assert.equal(fs.readFileSync(path.join(dir, e), 'latin1').includes('return x + y'), false, `${e} holds no code`);
+  assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).includes('didthework'), false, 'git does not see the copies');
+  assert.equal(fs.readdirSync(dir).filter((e) => e.startsWith('f-')).length, 2);
   // nothing changed: the next checkpoint only says so, and a deleted file is noted as gone
   fs.rmSync(path.join(repo, '.env'));
   fs.rmSync(path.join(repo, 'pic.bin'));
@@ -279,7 +287,7 @@ test('hook: a prompt and a stop each take a checkpoint when recording is on, and
   const call = (sid, ev) => handle(JSON.stringify({ session_id: sid, hook_event_name: ev, prompt: 'hello', last_assistant_message: 'done', cwd: repo }));
   // not registered: nothing is kept
   await call('k0', 'UserPromptSubmit');
-  assert.equal(fs.existsSync(path.join(checkpointDir(), 'k0')), false);
+  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k0')), false);
   fs.mkdirSync(process.env.DTW_HOME, { recursive: true });
   fs.writeFileSync(path.join(process.env.DTW_HOME, 'config.json'), JSON.stringify({ handle: 't', token: 'tok_aaaaaaaaaaaaaaaaaaaaaaaa' }));
   assert.equal(await call('k1', 'UserPromptSubmit'), 'recorded');
@@ -288,10 +296,175 @@ test('hook: a prompt and a stop each take a checkpoint when recording is on, and
   assert.deepEqual(list.map((c) => c.ev), ['prompt', 'stop']);
   assert.ok(list[0].files['new.js']);
   // the live chain holds the prompt and the reply only
-  const log = fs.readFileSync(path.join(process.env.DTW_HOME, 'live', 'k1.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).type);
-  assert.deepEqual(log, ['prompt', 'response']);
+  const recs = fs.readFileSync(path.join(process.env.DTW_HOME, 'live', 'k1.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(recs.map((r) => r.type), ['prompt', 'response']);
+  // each record's ref is the keyed hash of the checkpoint taken at that moment
+  const { sessionKey } = await import('../scripts/lib/live.mjs');
+  assert.deepEqual(recs.map((r) => r.ref), list.map((c) => manifestHash(sessionKey('k1'), c)));
   process.env.DTW_CHECKPOINTS = '0';
   await call('k2', 'UserPromptSubmit');
   delete process.env.DTW_CHECKPOINTS;
-  assert.equal(fs.existsSync(path.join(checkpointDir(), 'k2')), false);
+  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k2')), false);
+});
+
+// ---------- plugin 0.28.0: the chain vouches for checkpoints, tighter rules, less kept ----------
+
+// One turn in which the agent writes add.js, then the person types times.js before the next prompt.
+function typedAfterAi(repo, id, { stop = cp, prompt = cp, between = () => {}, before = () => {} } = {}) {
+  const s = sess(repo, id);
+  s.user(T(1), 'Add an add function in add.js');
+  cp(repo, id, 'prompt', T(1));
+  before(s);
+  s.write(T(1, 1), path.join(repo, 'add.js'), AI);
+  stop(repo, id, 'stop', T(1, 2));
+  fs.writeFileSync(path.join(repo, 'times.js'), HAND);
+  between(s);
+  s.user(T(1, 30), 'commit');
+  prompt(repo, id, 'prompt', T(1, 30));
+  return s;
+}
+const typedBy = (repo) => run({ commit: 'HEAD', cwd: repo }).res.perFile.find((f) => f.file.endsWith('times.js')).drafting.person;
+const plain = (repo, id, ev, t) => takeCheckpoint({ hook_event_name: ev === 'stop' ? 'Stop' : 'UserPromptSubmit', session_id: id, cwd: repo }, Date.parse(t));
+
+test('chain: a checkpoint the live chain does not vouch for, or one changed afterwards, gives no credit', () => {
+  // the honest case first
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'v1').save(projects);
+    commit(repo, T(2));
+    assert.ok(typedBy(repo) > 50);
+  }
+  // a checkpoint written without a chain record (added by hand later)
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'v2', { prompt: plain }).save(projects);
+    commit(repo, T(2));
+    assert.equal(typedBy(repo), 0);
+  }
+  // a vouched checkpoint whose file list is edited afterwards
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'v3').save(projects);
+    const f = path.join(storeOf(repo), 'v3', '000002.json');
+    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    j.t = T(1, 5);
+    fs.writeFileSync(f, JSON.stringify(j));
+    commit(repo, T(2));
+    assert.equal(typedBy(repo), 0);
+  }
+  // a fingerprint whose bytes are changed
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'v4').save(projects);
+    const list = loadCheckpoints(repo).get('v4');
+    const blob = path.join(storeOf(repo), 'v4', `f-${list[2].files['times.js']}`);
+    fs.writeFileSync(blob, Buffer.concat([fs.readFileSync(blob), Buffer.alloc(12, 7)]));
+    commit(repo, T(2));
+    assert.equal(typedBy(repo), 0);
+  }
+});
+
+test('commit: a shell job left running in an earlier turn, or an agent tool call between the stop and the prompt, credits nobody', () => {
+  // a detached job from the turn before the one that ended at the stop
+  {
+    const { repo, projects } = setup();
+    const s = sess(repo, 'j1');
+    s.user(T(0, 30), 'start the generator');
+    cp(repo, 'j1', 'prompt', T(0, 30));
+    s.tool(T(0, 31), 'Bash', { command: 'nohup node gen.js > out.log 2>&1 &' }, { stdout: '', stderr: '' });
+    cp(repo, 'j1', 'stop', T(0, 32));
+    s.user(T(1), 'Add an add function in add.js');
+    cp(repo, 'j1', 'prompt', T(1));
+    s.write(T(1, 1), path.join(repo, 'add.js'), AI);
+    cp(repo, 'j1', 'stop', T(1, 2));
+    fs.writeFileSync(path.join(repo, 'times.js'), HAND);
+    s.user(T(1, 30), 'commit');
+    cp(repo, 'j1', 'prompt', T(1, 30));
+    s.save(projects);
+    commit(repo, T(2));
+    assert.equal(typedBy(repo), 0);
+  }
+  // a dev server or a test run in the background does not take the credit away
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'j2', { before: (s) => s.tool(T(1), 'Bash', { command: 'npm run dev', run_in_background: true }, { stdout: '', stderr: '' }) }).save(projects);
+    commit(repo, T(2));
+    assert.ok(typedBy(repo) > 50);
+  }
+  // the agent used a tool after its Stop and before the person's prompt (a background agent)
+  {
+    const { repo, projects } = setup();
+    typedAfterAi(repo, 'j3', { between: (s) => s.tool(T(1, 10), 'Read', { file_path: path.join(repo, 'base.js') }) }).save(projects);
+    commit(repo, T(2));
+    assert.equal(typedBy(repo), 0);
+  }
+});
+
+test('hook: a checkpoint that runs out of time is given up and leaves a hole in the numbering', () => {
+  const { repo } = setup();
+  fs.writeFileSync(path.join(repo, 'new.js'), AI);
+  const input = (ev) => ({ hook_event_name: ev, session_id: 't1', cwd: repo });
+  assert.equal(takeCheckpoint(input('Stop'), Date.parse(T(1))).n, 1);
+  assert.equal(takeCheckpoint(input('UserPromptSubmit'), Date.parse(T(1, 1)), { budgetMs: 0 }), null);
+  const next = takeCheckpoint(input('Stop'), Date.parse(T(1, 2)));
+  assert.equal(next.n, 3);
+  assert.equal(next.same, undefined, 'the checkpoint after a hole lists its files in full');
+  assert.deepEqual(loadCheckpoints(repo).get('t1').map((c) => c.n), [1, 3]);
+});
+
+test('fingerprints: a line known from nowhere earns no Writing credit, so credit is by whole clauses', () => {
+  // The person types two lines between turns. Before the commit one of them is changed by
+  // something that leaves no record of how it read (here: a second hand edit after the last
+  // checkpoint), so only the untouched line is rebuilt at the checkpoint.
+  const { repo, projects } = setup();
+  const s = sess(repo, 'w1');
+  s.user(T(1), 'Add an add function in add.js');
+  cp(repo, 'w1', 'prompt', T(1));
+  s.write(T(1, 1), path.join(repo, 'add.js'), AI);
+  cp(repo, 'w1', 'stop', T(1, 2));
+  fs.writeFileSync(path.join(repo, 'two.js'), 'export const first = 1;\nexport const second = 2;\n');
+  s.user(T(1, 30), 'thanks');
+  cp(repo, 'w1', 'prompt', T(1, 30));
+  cp(repo, 'w1', 'stop', T(1, 31));
+  s.save(projects);
+  const whole = 'export const first = 1;\nexport const second = 2;\n'.length;
+  fs.writeFileSync(path.join(repo, 'two.js'), 'export const first = 1;\nexport const second = 22;\n');
+  commit(repo, T(2));
+  const got = run({ commit: 'HEAD', cwd: repo }).res.perFile.find((f) => f.file.endsWith('two.js')).drafting.person;
+  assert.ok(got > 15 && got < whole - 15, `one of the two lines: ${got} of ${whole}`);
+});
+
+test('hook: a file whose name looks like a secret is not fingerprinted', () => {
+  const { repo } = setup();
+  fs.writeFileSync(path.join(repo, 'prod.tfvars'), 'region = "us-east-1"\n');
+  fs.writeFileSync(path.join(repo, 'fine.js'), 'export const token = makeToken(1);\n');
+  const a = plain(repo, 's1', 'stop', T(1));
+  assert.deepEqual(Object.keys(a.files), ['fine.js']);
+  assert.deepEqual([...a.skipped].sort(), ['prod.tfvars']);
+});
+
+test('copies: deleted after 30 days, purged on request, and an earlier plugin\'s home-folder copies are removed', async () => {
+  const { repo } = setup();
+  fs.writeFileSync(path.join(repo, 'new.js'), AI);
+  plain(repo, 'old', 'stop', T(1));
+  plain(repo, 'new', 'stop', T(1));
+  const store = storeOf(repo);
+  const longAgo = new Date(Date.now() - (CP_KEEP_DAYS + 1) * 86400_000);
+  fs.utimesSync(path.join(store, 'old'), longAgo, longAgo);
+  assert.equal(checkpointStats()[0].sessions, 2);
+  fs.mkdirSync(path.join(legacyCheckpointDir(), 'sess'), { recursive: true });
+  assert.equal(pruneCheckpoints(), 1);
+  assert.deepEqual(fs.readdirSync(store).filter((n) => !n.startsWith('.')), ['new']);
+  assert.equal(fs.existsSync(legacyCheckpointDir()), false);
+  // the size cap removes the oldest sessions first and never the one being written
+  assert.equal(pruneStore(store, Date.now(), 'new'), 0);
+  assert.equal(purgeCheckpoints(), 1);
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'didthework')), false);
+  assert.deepEqual(checkpointStats(), []);
+  // `dtw checkpoints off` (config) stops the hook taking them
+  const { handle } = await import('../scripts/hook.mjs');
+  process.env.DTW_LIVE_NO_SEND = '1';
+  fs.writeFileSync(path.join(process.env.DTW_HOME, 'config.json'), JSON.stringify({ handle: 't', token: 'tok_aaaaaaaaaaaaaaaaaaaaaaaa', checkpoints: false }));
+  assert.equal(await handle(JSON.stringify({ session_id: 'off1', hook_event_name: 'UserPromptSubmit', prompt: 'hello', cwd: repo })), 'recorded');
+  assert.equal(fs.existsSync(path.join(repo, '.git', 'didthework')), false);
 });

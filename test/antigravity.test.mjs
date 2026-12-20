@@ -300,3 +300,34 @@ test('antigravity build: agent prompts and the version are found without agents/
   fs.writeFileSync(path.join(root, 'agents', 'scorer.md'), 'x');
   assert.equal(agentFile('scorer', root), path.join(root, 'agents', 'scorer.md'));
 });
+
+// Working-tree checkpoints in Antigravity CLI (plugin 0.28.0): PreInvocation 0 is the prompt and
+// Stop the reply, so the same checkpoints are taken and tied to the chain.
+test('antigravity: code typed between turns is the person\'s, from a checkpoint the chain vouches for', withEnv(async (home) => {
+  const { gitRepo, typedCredit, TYPED } = await import('./helpers.mjs');
+  const cwd = path.join(home, 'work');
+  const repo = gitRepo(cwd);
+  const doc = path.join(cwd, 'plan.md');
+  writeIndex([{ id: CID, cwd }]);
+  const steps = sampleSteps(cwd);
+  const tp = writeConversation(CID, steps);
+  const base = { conversationId: CID, rootConversationId: CID, cwd, transcriptPath: tp };
+  const send = async (a) => (await handleAgy(JSON.stringify({ ...base, ...a }))).status;
+  await send({ hookEventName: 'SessionStart', lastUserInput: 'Write plan.md with our launch steps.' });
+  await send({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'Write plan.md with our launch steps.' });
+  fs.writeFileSync(doc, 'step one\n');
+  await send({ hookEventName: 'PostToolUse', stepIdx: 2, error: '', toolCall: { name: 'write_file', args: steps[1].tool_calls[0].args } });
+  fs.writeFileSync(doc, 'step one\nstep two\n');
+  await send({ hookEventName: 'PostToolUse', stepIdx: 5, error: '', toolCall: { name: 'edit_file', args: steps[4].tool_calls[0].args } });
+  const turn1 = writeConversation(CID, steps.slice(0, 9));
+  await send({ hookEventName: 'Stop', transcriptPath: turn1 });
+  writeConversation(CID, steps);
+  fs.writeFileSync(path.join(cwd, 'double.js'), TYPED);
+  await send({ hookEventName: 'PreInvocation', invocationNum: 0, lastUserInput: 'Thanks, that is all.' });
+  await send({ hookEventName: 'Stop' });
+  assert.ok(L.readLog(CID).filter((r) => r.type === 'prompt' || r.type === 'response').every((r) => /^[0-9a-f]{64}$/.test(r.ref)));
+  repo.commitAll();
+  const got = await typedCredit(cwd, 'double.js');
+  assert.ok(got.person > 20, `typed code is the person's: ${got.person}`);
+  assert.equal(got.live.claimed, 'live', got.live.reason);
+}));

@@ -1,3 +1,5 @@
+import { takeCheckpoint } from '../scripts/lib/checkpoint.mjs';
+import { recordingKey, appendRecord, contentHash } from '../scripts/lib/live.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -158,4 +160,36 @@ export function zipEntries(entries) {
   end.writeUInt32LE(cd.length, 12);
   end.writeUInt32LE(off, 16);
   return Buffer.concat([...locals, cd, end]);
+}
+
+// A working-tree checkpoint as the hook takes it: stored, and its keyed hash written into the
+// session's live chain as the ref of a prompt or response record, so a stamp reads it
+// (checkpoint.mjs manifestHash; dtw.mjs reads only checkpoints the chain vouches for).
+export function chainedCheckpoint(input, now = Date.now()) {
+  const sid = input.session_id;
+  const key = recordingKey(sid);
+  const cp = takeCheckpoint(input, now, { key });
+  if (cp?.mh) appendRecord(sid, { type: input.hook_event_name === 'Stop' ? 'response' : 'prompt', sha256: contentHash(key, `checkpoint ${cp.n}`), ref: cp.mh }, new Date(now));
+  return cp;
+}
+
+// For the per-host checkpoint tests: make `dir` a git repository with one old commit, and later
+// commit everything in it as the person. typedCredit stamps HEAD and gives the person's Building
+// characters in `name`, with the live claim.
+export function gitRepo(dir) {
+  const g = (args, date = '2026-01-01T00:00:00Z') => execFileSync('git', args, { cwd: dir, stdio: 'pipe', env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  fs.mkdirSync(dir, { recursive: true });
+  g(['init', '-q', '-b', 'main']);
+  g(['config', 'user.email', 't@t']);
+  fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+  g(['add', '.']);
+  g(['commit', '-q', '-m', 'base']);
+  return { commitAll: () => { g(['add', '.'], new Date().toISOString()); g(['commit', '-q', '-m', 'work'], new Date().toISOString()); } };
+}
+export const TYPED = 'export const double = (x) => x * 2;\n';
+export async function typedCredit(repo, name) {
+  const { prepare, computeRun } = await import('../scripts/dtw.mjs');
+  const prep = prepare({ commit: 'HEAD', cwd: repo });
+  const res = computeRun(prep.manifest.run_id, { items: [], rounds: [], key_claims: [], understanding: [] }, {});
+  return { person: res.perFile.find((f) => f.file.endsWith(name)).drafting.person, live: res.payload.live, checkpoint: res.checkpoint };
 }

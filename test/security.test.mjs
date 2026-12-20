@@ -309,7 +309,7 @@ test('export writes to the backups folder in the didthework folder, private, and
 
 // ---------------- 4. copies of files Codex edited ----------------
 
-test('copies of files Codex edited are deleted 90 days after a session\'s last edit', async () => {
+test('copies of files Codex edited are deleted 7 days after a session\'s last edit', async () => {
   const h = tmpdir();
   await withEnv({ DTW_HOME: h, DTW_LIVE_NO_SEND: '1', DTW_LIVE: undefined }, async () => {
     const now = Date.now();
@@ -319,14 +319,14 @@ test('copies of files Codex edited are deleted 90 days after a session\'s last e
       fs.utimesSync(path.join(versionsDir(), sid, ref), days(age), days(age));
     };
     const setDir = (sid, age) => fs.utimesSync(path.join(versionsDir(), sid), days(age), days(age));
-    put('old-session', 'a', 120);
-    put('old-session', 'b', 91);
-    setDir('old-session', 91);
+    put('old-session', 'a', VERSIONS_KEEP_DAYS + 30);
+    put('old-session', 'b', VERSIONS_KEEP_DAYS + 1);
+    setDir('old-session', VERSIONS_KEEP_DAYS + 1);
     put('recent-session', 'a', 200);
     put('recent-session', 'b', 3);
     setDir('recent-session', 3);
     put('touched-file', 'a', 200);
-    put('touched-file', 'b', 10); // a file rewritten in place leaves the folder's own date old
+    put('touched-file', 'b', 2); // a file rewritten in place leaves the folder's own date old
     setDir('touched-file', 200);
     put('edge-session', 'a', VERSIONS_KEEP_DAYS - 1);
     setDir('edge-session', VERSIONS_KEEP_DAYS - 1);

@@ -17,7 +17,7 @@
 //    the checkpoints, which doc stamps read too (dtw.mjs).
 //
 // Everything stays on this machine under $DTW_HOME/live/files/<session>/ (mode 700/600), only for
-// files inside the session's working folder, and is deleted with the session's other copies 90
+// files inside the session's working folder, and is deleted with the session's other copies 7
 // days after its newest file (codex.mjs pruneVersions). Nothing here reaches the server.
 //
 // Layout of a session folder (beside the per-edit copies named by tool id):
@@ -33,7 +33,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { versionsDir, saveVersion, readVersion, insideFolder } from './codex.mjs';
-import { SECRET, CP_MAX_BYTES } from './checkpoint.mjs';
+import { SECRET, CP_MAX_BYTES, hasSecretText } from './checkpoint.mjs';
 
 const SAFE = /^[A-Za-z0-9_-]{1,100}$/;
 // A turn copy reads every tracked file at each prompt and reply, so both are bounded to keep the
@@ -69,7 +69,8 @@ export function keepEditCopy(input, data) {
   const f = input?.tool_input?.file_path;
   if (!Buffer.isBuffer(data) || typeof f !== 'string' || typeof ref !== 'string' || !SAFE.test(ref)) return false;
   const abs = path.resolve(input.cwd || '/', f);
-  if (!insideFolder(input.cwd, abs) || SECRET.test(abs)) return false;
+  // no copy of a file whose name or text looks like a secret (checkpoint.mjs)
+  if (!insideFolder(input.cwd, abs) || SECRET.test(abs) || hasSecretText(data)) return false;
   const ok = saveVersion(sid, ref, data);
   rememberPath(sid, abs, data);
   return ok;
@@ -166,7 +167,7 @@ export function copyTurn(input, now = new Date(), { checkpoint = null } = {}) {
       if (!st.isFile() || st.size > TURN_MAX_BYTES) continue;
       if (covered.has(p.abs) && st.size <= CP_MAX_BYTES) continue;
       const data = fs.readFileSync(p.abs);
-      if (data.subarray(0, 8000).includes(0)) continue; // binary
+      if (data.subarray(0, 8000).includes(0) || hasSecretText(data)) continue; // binary, or holds a key
       const h = sha(data);
       if (h === p.h) continue;
       const ref = `turn-${now.getTime()}-${crypto.randomBytes(4).toString('hex')}`;

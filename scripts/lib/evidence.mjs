@@ -1,6 +1,7 @@
 // Builds the evidence package: a numbered, ordered list of events from the sessions that produced
 // an artifact, and the file-version trackers used for Drafting and Editing.
 
+import { hidePlaceholders, dropPlaceholders } from './checkpoint.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FileTracker, diffLines, splitOutside, tokenize, versionRuns } from './measures.mjs';
@@ -102,14 +103,15 @@ export function handEdit(file, beforeNorm, afterNorm) {
   }
   flush(a.length, b.length);
   if (!out.length) return null;
-  let body = out.join('\n');
-  let said = added.join('\n');
+  // Lines a checkpoint knows only by fingerprint are never shown or quoted (checkpoint.mjs).
+  let body = hidePlaceholders(out.join('\n'));
+  let said = dropPlaceholders(added.join('\n'));
   if (body.length > HAND_EDIT_CAP) {
     body = body.slice(0, HAND_EDIT_CAP) + `\n[… ${body.length - HAND_EDIT_CAP} more chars of this hand edit not shown …]`;
     said = said.slice(0, HAND_EDIT_CAP);
   }
   const head = `[The person changed ${path.basename(file)} [ARTIFACT] by hand, outside the AI. The change was made before this point in the record and is seen here. "-" lines were removed, "+" lines are what the person wrote.]`;
-  return { text: `${head}\n${body}`, said, removed: removed.join('\n') };
+  return { text: `${head}\n${body}`, said, removed: dropPlaceholders(removed.join('\n')) };
 }
 
 // The hand edit, if any, between the last content the trackers knew and the final artifact. Uses

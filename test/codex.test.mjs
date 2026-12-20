@@ -306,3 +306,37 @@ test('Codex scorer: fast tier by default, retried once on the Codex default if i
   assert.notEqual(r2.status, 0, 'an explicit model is not swapped');
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1);
 });
+
+// Working-tree checkpoints in Codex (plugin 0.28.0): the same hook, so code typed between two turns
+// in a file Codex never wrote is the person's, and the checkpoint's hash in the chain leaves the
+// session Recorded Live.
+test('Codex: code typed between turns is the person\'s, from a checkpoint the chain vouches for', withEnv(async (home) => {
+  const { gitRepo, typedCredit, TYPED } = await import('./helpers.mjs');
+  const work = path.join(home, 'work');
+  const repo = gitRepo(work);
+  const doc = path.join(work, 'plan.md');
+  const hook = (o) => handle(JSON.stringify({ session_id: SID, cwd: work, transcript_path: '/x', ...o }));
+  const v1 = '# Garden plan\n\nPlant tomatoes in May.\n';
+  await hook({ hook_event_name: 'SessionStart', source: 'startup' });
+  await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'Draft a short garden plan in plan.md' });
+  fs.writeFileSync(doc, v1);
+  await hook({ hook_event_name: 'PostToolUse', tool_name: 'apply_patch', tool_use_id: 'exec-1', tool_input: { command: `*** Begin Patch\n*** Add File: ${doc}\n+${v1.trimEnd().split('\n').join('\n+')}\n*** End Patch` } });
+  await hook({ hook_event_name: 'Stop', last_assistant_message: 'Drafted plan.md.' });
+  fs.writeFileSync(path.join(work, 'double.js'), TYPED);
+  await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'commit it' });
+  await hook({ hook_event_name: 'Stop', last_assistant_message: 'Committed.' });
+  const log = L.readLog(SID);
+  assert.ok(log.filter((r) => r.type === 'prompt' || r.type === 'response').every((r) => /^[0-9a-f]{64}$/.test(r.ref)), 'each prompt and reply record carries a checkpoint hash');
+  writeRollout(home, [
+    line('2026-11-17T08:00:00Z', 'session_meta', { id: SID, session_id: SID, cwd: work }),
+    item('2026-11-17T08:00:01Z', { type: 'UserMessage', content: [{ type: 'text', text: 'Draft a short garden plan in plan.md' }] }),
+    item('2026-11-17T08:00:02Z', { type: 'FileChange', id: 'exec-1', status: 'completed', changes: { [doc]: { type: 'add', content: v1 } } }),
+    item('2026-11-17T08:00:03Z', { type: 'AgentMessage', id: 'm1', content: [{ type: 'Text', text: 'Drafted plan.md.' }], phase: 'final_answer' }),
+    item('2026-11-17T08:01:00Z', { type: 'UserMessage', content: [{ type: 'text', text: 'commit it' }] }),
+    item('2026-11-17T08:01:03Z', { type: 'AgentMessage', id: 'm2', content: [{ type: 'Text', text: 'Committed.' }], phase: 'final_answer' }),
+  ]);
+  repo.commitAll();
+  const got = await typedCredit(work, 'double.js');
+  assert.ok(got.person > 20, `typed code is the person's: ${got.person}`);
+  assert.equal(got.live.claimed, 'live', got.live.reason);
+}));
