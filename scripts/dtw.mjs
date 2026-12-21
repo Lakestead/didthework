@@ -63,7 +63,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkNotes, checkNotices, savedChecks, listChecks, checkEmail, checkCode, checkGithub, checkClear, forgetChecks } from './lib/check.mjs';
 import { runDirectly } from './lib/main.mjs';
 import { setupSteps, helpText, update as updatePlugin, installedVersion, readState, newer, noteDeletion } from './lib/onboard.mjs';
-import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
+import { findDocSessions, findCommitSessions, findRelatedSessions, explicitSessions, startingSessions, findConnectorSessions, findSourceSessions } from './lib/sessions.mjs';
 import { parseRef, classify, TYPES } from './lib/connector.mjs';
 import { isOfficeFile, officeText, officeTextVariants, officeNotes, exportText } from './lib/office.mjs';
 import { parseRevisions, revisionIndex, parseComments, personComments } from './lib/appextras.mjs';
@@ -203,15 +203,17 @@ export const RELATED_DAYS = 30;
 
 // Related sessions: thinking done in sessions that never changed the artifact. Automatic
 // discovery (unless noRelated) plus explicit ids. They feed Thinking and rounds, never measures.
-function addRelated(producing, { names, paths, noRelated, sessionIds, extraHit = null }) {
+function addRelated(producing, { names, paths, noRelated, sessionIds, extraHit = null, fileFrom = null }) {
   const firsts = producing.map((s) => Date.parse(s.firstTouch)).filter((x) => !Number.isNaN(x));
   const lasts = producing.map((s) => Date.parse(s.lastTouch)).filter((x) => !Number.isNaN(x));
   const from = Math.min(...firsts) - RELATED_DAYS * 86_400_000;
   const to = Math.max(...lasts);
   const window = { from, to };
-  const related = noRelated ? [] : findRelatedSessions({ producing, names, paths, from, to, relayPrompts: producing.relayPrompts, extraHit });
+  const related = noRelated ? [] : findRelatedSessions({ producing, names, paths, from, to, relayPrompts: producing.relayPrompts, extraHit, fileFrom });
   const explicit = explicitSessions(sessionIds || [], [...producing, ...related], producing.relayPrompts).map((s) => ({ ...s, window: { from: 0, to } }));
-  return { related: [...related, ...explicit], window };
+  const taken = new Set([...related, ...explicit].map((s) => s.file));
+  const starters = noRelated ? [] : startingSessions(producing, producing.relayPrompts).filter((s) => !taken.has(s.file));
+  return { related: [...related, ...explicit, ...starters], window };
 }
 
 // An app link or id given where a file is expected: not an existing file, and parseable.
@@ -597,6 +599,7 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     ({ related, window: relWindow } = addRelated(sessions, {
       names: [...files.flatMap((f) => [path.relative(root, f), f]), ...(info ? [info.url, `#${info.number}`].filter(Boolean) : [])],
       paths: files.map((f) => path.resolve(f)),
+      fileFrom,
       noRelated,
       sessionIds,
     }));
@@ -649,6 +652,7 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     ({ related, window: relWindow } = addRelated(sessions, {
       names: files.flatMap((f) => [path.relative(root, f), f]),
       paths: files.map((f) => path.resolve(f)),
+      fileFrom,
       noRelated,
       sessionIds,
     }));
@@ -686,7 +690,7 @@ export function prepare({ file, commit, app, appType, textFile, revisionsFile = 
     work_kind: String(workKind).slice(0, 30),
     created: new Date().toISOString(),
     sessions: sessions.map((s) => ({ file: s.file, sessionId: s.sessionId, cwd: s.cwd, touches: s.touches, shellTouches: s.shellTouches, firstTouch: s.firstTouch, lastTouch: s.lastTouch })),
-    related_sessions: related.map((s) => ({ file: s.file, sessionId: s.sessionId, cwd: s.cwd, explicit: !!s.explicit, mentions: s.touches, firstMention: s.firstTouch, lastMention: s.lastTouch })),
+    related_sessions: related.map((s) => ({ file: s.file, sessionId: s.sessionId, cwd: s.cwd, explicit: !!s.explicit, ...(s.startedBy ? { started_producing: true } : {}), mentions: s.touches, firstMention: s.firstTouch, lastMention: s.lastTouch })),
     candidate_sessions: candidates,
     events: events.length,
     person_messages: events.filter((e) => e.who === 'person' && e.kind !== 'person_edit' && e.kind !== 'person_review' && e.kind !== 'person_comment').length,
@@ -1936,7 +1940,7 @@ async function main() {
         manifest.review_only ? `Sessions that read or reviewed it: ${manifest.sessions.length}` : `Producing sessions (changed the artifact): ${manifest.sessions.length}`,
         ...manifest.sessions.map((s) => `  ${s.sessionId || path.basename(s.file)}  ${s.firstTouch?.slice(0, 16)} to ${s.lastTouch?.slice(0, 16)}  (${s.touches} edits${s.shellTouches ? `, ${s.shellTouches} by shell` : ''})`),
         `Related sessions (no edits, so they count for Thinking and rounds only): ${manifest.related_sessions.length}`,
-        ...manifest.related_sessions.map((s) => `  ${s.sessionId || path.basename(s.file)}  ${s.explicit ? '(--session)' : `${s.firstMention?.slice(0, 16)} to ${s.lastMention?.slice(0, 16)}  (${s.mentions} mentions or reads)`}`),
+        ...manifest.related_sessions.map((s) => `  ${s.sessionId || path.basename(s.file)}  ${s.explicit ? '(--session)' : s.started_producing ? '(started a producing session)' : `${s.firstMention?.slice(0, 16)} to ${s.lastMention?.slice(0, 16)}  (${s.mentions} mentions or reads)`}`),
         ...(manifest.candidate_sessions?.length
           ? [
               `Earlier sessions NOT included (they wrote documents these sessions read${(flags.folder || []).length ? ', or files in the folder you named' : ''}): ${manifest.candidate_sessions.length}`,

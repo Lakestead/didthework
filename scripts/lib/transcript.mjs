@@ -78,6 +78,9 @@ export const RELAY_TOOLS = /(spawn_session|send_prompt|create_session|^SendMessa
 export const RELAY_NEEDLES = ['__spawn_session","input"', '__send_prompt","input"', '__create_session","input"', '"name":"SendMessage","input"'];
 export function relayPromptsFrom(files) {
   const set = new Set();
+  // Which session sent each prompt (December 21, 2026), so a session another one started can be
+  // traced back to the session where the person did the thinking.
+  set.senders = new Map();
   const needles = RELAY_NEEDLES.map((n) => Buffer.from(n));
   for (const f of files) {
     let buf;
@@ -109,7 +112,12 @@ export function relayPromptsFrom(files) {
       for (const b of blocksOf(r)) {
         if (b.type !== 'tool_use' || !RELAY_TOOLS.test(b.name || '')) continue;
         const p = b.input?.prompt ?? b.input?.message;
-        if (typeof p === 'string' && p.trim()) set.add(canonText(p));
+        if (typeof p === 'string' && p.trim()) {
+          const k = canonText(p);
+          set.add(k);
+          if (!set.senders.has(k)) set.senders.set(k, new Set());
+          set.senders.get(k).add(parentSessionOf(f));
+        }
       }
     }
   }

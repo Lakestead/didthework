@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { canonText } from './text.mjs';
 import { loadSession, editedPath, wikiReadPath, parentSessionOf, shellTouch, relayPromptsFrom, RELAY_NEEDLES } from './transcript.mjs';
 import { allRollouts, codexSessionsDir, isCodexRollout, readRolloutBytes, rolloutById, rolloutMayTouch } from './codex.mjs';
 import { allGrokSessions, grokSessionsDir, isGrokSession, grokSessionById, grokSiblings, grokMayTouch } from './grok.mjs';
@@ -334,7 +335,27 @@ export function sessionFileById(id) {
 // Sessions that shaped the artifact without changing it: in the same project folders as the
 // producing sessions, a PERSON message names the artifact (`names`: basename, path, repo-relative
 // path) or the AI read it (`paths`), at a time within [from, to]. Producing sessions excluded.
-export function findRelatedSessions({ producing, names, paths, from, to, relayPrompts = null, extraHit = null }) {
+// fileFrom (commits and ranges): Map path -> the time the file was last committed before this
+// change. A session counts for a file only from then on, because that is when this change to it
+// was written (December 21, 2026: a project's changelog drew in sessions from two weeks before).
+export function findRelatedSessions({ producing, names, paths, from, to, relayPrompts = null, extraHit = null, fileFrom = null }) {
+  // A submodule in a commit is a folder, not a file: its name ("mac", "ios") is no evidence that a
+  // message was about this work, and reading inside it is not reading the change (December 21,
+  // 2026: in one project every message that "named" a file of one commit had named a submodule).
+  const isDir = (p) => {
+    try {
+      return fs.statSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const folders = paths.filter(isDir);
+  paths = paths.filter((p) => !folders.includes(p));
+  names = names.filter((n) => n && !folders.some((d) => n === d || d.endsWith(`${path.sep}${n}`) || d.endsWith(`/${n}`)));
+  if (!names.length && !paths.length) return [];
+  const since = (p) => Math.max(from, fileFrom?.get(p) ?? from);
+  const fileOfName = (n) => paths.find((p) => p === n || p.endsWith(`${path.sep}${n}`) || p.endsWith(`/${n}`));
+  const after = (r, p) => Date.parse(r.t) >= (p ? since(p) : from);
   const exclude = new Set(producing.map((s) => s.file));
   const own = (f) => isGrokSession(f) || isAgySession(f);
   const dirs = [...new Set(producing.filter((s) => !own(s.file)).map((s) => path.dirname(s.file)))];
@@ -364,21 +385,86 @@ export function findRelatedSessions({ producing, names, paths, from, to, relayPr
     const hits = s.records.filter((r) => {
       const t = r.t ? Date.parse(r.t) : NaN;
       if (!(t >= from && t <= to)) return false;
-      if (r.kind === 'person') return names.some((n) => r.text.includes(n));
+      if (r.kind === 'person') return names.some((n) => namesInText(r.text, n) && after(r, fileOfName(n)));
       if (extraHit && extraHit(r)) return true;
-      if (r.kind === 'tool_use' && r.name === 'Read') return pathSet.has(path.resolve(r.input?.file_path || ''));
-      if (wikiReadPath(r)) return pathSet.has(wikiReadPath(r));
+      if (r.kind === 'tool_use' && r.name === 'Read') {
+        const p = path.resolve(r.input?.file_path || '');
+        return pathSet.has(p) && after(r, p);
+      }
+      if (wikiReadPath(r)) return pathSet.has(wikiReadPath(r)) && after(r, wikiReadPath(r));
       if (r.kind === 'tool_use' && r.name === 'Bash' && typeof r.input?.command === 'string') {
         // the AI looked at it through the shell (cat, grep, ...): the command names the path, or
         // names the file in its directory
         const cmd = r.input.command;
-        return paths.some((p) => cmd.includes(p) || (cmd.includes(path.basename(p)) && (cmd.includes(path.dirname(p)) || r.cwd === path.dirname(p))));
+        return paths.some((p) => (cmd.includes(p) || (cmd.includes(path.basename(p)) && (cmd.includes(path.dirname(p)) || r.cwd === path.dirname(p)))) && after(r, p));
       }
       return false;
     });
-    if (hits.length) out.push(summarize(s, hits, 'related'));
+    if (!hits.length) continue;
+    // A session with no message from the person in the window adds nothing to Thinking, only
+    // text for the scorer to read (December 21, 2026: in one project these were sessions another
+    // session started; the session that started one is added by startingSessions instead).
+    const inWin = (r) => {
+      const t = r.t ? Date.parse(r.t) : NaN;
+      return t >= from && t <= to;
+    };
+    if (!s.records.some((r) => r.kind === 'person' && inWin(r))) continue;
+    out.push(summarize(s, hits, 'related'));
   }
   return sortByFirst(out);
+}
+
+// Does `text` name `n` as a whole word: "Changes.md" in "see Changes.md," but "mac" not in
+// "machine" and "ios" not in "scenarios".
+export function namesInText(text, n) {
+  const word = /[\p{L}\p{N}_]/u;
+  for (let i = text.indexOf(n); i !== -1; i = text.indexOf(n, i + 1)) {
+    const before = i > 0 ? text[i - 1] : '';
+    const after = text[i + n.length] || '';
+    if (!(before && word.test(before) && word.test(n[0])) && !(after && word.test(after) && word.test(n[n.length - 1]))) return true;
+  }
+  return false;
+}
+
+// The sessions that started the producing sessions (December 21, 2026, decided by Karl Wirth): a
+// session another session started (Nimbalyst spawn_session or send_prompt, a SendMessage) has only
+// an AI-written prompt, and the person's thinking is in the session that sent it. Each sender is
+// added as a related session, and its own sender in turn, up to `depth` levels.
+export function startingSessions(producing, relayPrompts, depth = 3) {
+  const senders = relayPrompts?.senders;
+  if (!senders?.size) return [];
+  const have = new Set(producing.map((s) => s.file));
+  const out = [];
+  const keys = [...senders.keys()];
+  const sentBy = (text) => {
+    const c = canonText(text);
+    const found = new Set();
+    for (const k of keys) {
+      const head = k.slice(0, 200);
+      if (c === k || (head.length >= 40 && c.includes(head))) for (const f of senders.get(k)) found.add(f);
+    }
+    return found;
+  };
+  let level = producing;
+  for (let d = 0; d < depth && level.length; d++) {
+    const next = [];
+    for (const s of level) {
+      for (const r of s.records) {
+        if (r.kind !== 'relay') continue;
+        for (const f of sentBy(r.text)) {
+          if (have.has(f) || !fs.existsSync(f)) continue;
+          have.add(f);
+          const p = loadSession(f, { relayPrompts });
+          const ts = p.records.map((x) => x.t).filter(Boolean);
+          const started = { ...p, role: 'related', startedBy: true, touches: 0, shellTouches: 0, firstTouch: ts[0], lastTouch: ts[ts.length - 1] };
+          out.push(started);
+          next.push(started);
+        }
+      }
+    }
+    level = next;
+  }
+  return out;
 }
 
 // Load sessions named with --session as related sessions (ignored if already producing).
