@@ -163,7 +163,7 @@ test('grok: code typed between turns is the person\'s, and the shutdown Stop tak
   fs.writeFileSync(path.join(cwd, 'double.js'), TYPED);
   await hook({ hook_event_name: 'UserPromptSubmit', prompt: 'commit it' });
   const dir = path.join(checkpointStore(cwd).store, SID);
-  assert.equal(fs.readdirSync(dir).filter((e) => /^\d+\.json$/.test(e)).length, 3, 'prompt, reply, prompt');
+  assert.equal(fs.readdirSync(dir).filter((e) => /^\d+\.json(\.gz)?$/.test(e)).length, 3, 'prompt, reply, prompt');
   writeSession(process.env.DTW_GROK_SESSIONS, cwd, SID, [
     { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Write plan.md with our launch steps.' }, _meta: { modelId: 'grok-4.7', promptIndex: 0 } },
     { sessionUpdate: 'tool_call', toolCallId: 'call-a-0', title: 'write', rawInput: { file_path: doc, content: 'step one\n' }, _meta: { 'x.ai/tool': { name: 'write' } } },

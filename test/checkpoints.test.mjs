@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 // Working-tree checkpoints (December 17, 2026): a change between the agent's Stop and the person's
 // next prompt is the person's, also in a file the agent never wrote, unless HEAD moved, the file
 // went back to its committed content, a background command was running, or it came faster than
@@ -85,18 +86,19 @@ test('hook: a checkpoint lists the changed files, copies each once and leaves se
   fs.writeFileSync(path.join(repo, 'pic.bin'), Buffer.from([1, 0, 2, 0]));
   fs.writeFileSync(path.join(repo, 'big.txt'), 'x'.repeat(CP_MAX_BYTES + 1));
   const a = cp(repo, 'h1', 'stop', T(1));
-  assert.deepEqual(Object.keys(a.files).sort(), ['base.js', 'new.js']);
+  assert.deepEqual(Object.keys(a.files).filter((k) => a.files[k] !== 'skip').sort(), ['base.js', 'new.js']);
   assert.deepEqual([...a.skipped].sort(), ['.env', 'big.txt', 'pic.bin']);
   // the fingerprints are inside the repository's own git folder
   const dir = path.join(storeOf(repo), 'h1');
   assert.ok(dir.startsWith(path.join(fs.realpathSync(repo), '.git', 'didthework')) || dir.startsWith(path.join(repo, '.git', 'didthework')));
   // only a fingerprint is kept: 1 byte, then 12 bytes for each piece of a line, and no text of the file
-  const fpFile = path.join(dir, `f-${a.files['new.js']}`);
+  const fps = path.join(storeOf(repo), '.fp');
+  const fpFile = path.join(fps, `f-${a.files['new.js']}`);
   assert.equal(fs.statSync(fpFile).size, 1 + 12 * AI.trimEnd().split('\n').flatMap(segmentsOf).length);
   assert.equal(fs.statSync(fpFile).mode & 0o777, 0o600);
-  for (const e of fs.readdirSync(dir)) assert.equal(fs.readFileSync(path.join(dir, e), 'latin1').includes('return x + y'), false, `${e} holds no code`);
+  for (const d of [dir, fps]) for (const e of fs.readdirSync(d)) assert.equal(fs.readFileSync(path.join(d, e), 'latin1').includes('return x + y'), false, `${e} holds no code`);
   assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).includes('didthework'), false, 'git does not see the copies');
-  assert.equal(fs.readdirSync(dir).filter((e) => e.startsWith('f-')).length, 2);
+  assert.equal(fs.readdirSync(fps).length, 2);
   // nothing changed: the next checkpoint only says so, and a deleted file is noted as gone
   fs.rmSync(path.join(repo, '.env'));
   fs.rmSync(path.join(repo, 'pic.bin'));
@@ -357,7 +359,7 @@ test('chain: a checkpoint the live chain does not vouch for, or one changed afte
     const { repo, projects } = setup();
     typedAfterAi(repo, 'v4').save(projects);
     const list = loadCheckpoints(repo).get('v4');
-    const blob = path.join(storeOf(repo), 'v4', `f-${list[2].files['times.js']}`);
+    const blob = path.join(storeOf(repo), '.fp', `f-${list[2].files['times.js']}`);
     fs.writeFileSync(blob, Buffer.concat([fs.readFileSync(blob), Buffer.alloc(12, 7)]));
     commit(repo, T(2));
     assert.equal(typedBy(repo), 0);
@@ -408,7 +410,8 @@ test('hook: a checkpoint that runs out of time is given up and leaves a hole in 
   assert.equal(takeCheckpoint(input('UserPromptSubmit'), Date.parse(T(1, 1)), { budgetMs: 0 }), null);
   const next = takeCheckpoint(input('Stop'), Date.parse(T(1, 2)));
   assert.equal(next.n, 3);
-  assert.equal(next.same, undefined, 'the checkpoint after a hole lists its files in full');
+  assert.equal(next.same, undefined);
+  assert.ok(fs.existsSync(path.join(storeOf(repo), 't1', '000003.json.gz')), 'the checkpoint after a hole lists its files in full');
   assert.deepEqual(loadCheckpoints(repo).get('t1').map((c) => c.n), [1, 3]);
 });
 
@@ -439,8 +442,44 @@ test('hook: a file whose name looks like a secret is not fingerprinted', () => {
   fs.writeFileSync(path.join(repo, 'prod.tfvars'), 'region = "us-east-1"\n');
   fs.writeFileSync(path.join(repo, 'fine.js'), 'export const token = makeToken(1);\n');
   const a = plain(repo, 's1', 'stop', T(1));
-  assert.deepEqual(Object.keys(a.files), ['fine.js']);
+  assert.deepEqual(Object.keys(a.files).filter((k) => a.files[k] !== 'skip'), ['fine.js']);
   assert.deepEqual([...a.skipped].sort(), ['prod.tfvars']);
+});
+
+test('storage: a project\'s sessions share fingerprints, and a checkpoint records only what changed', () => {
+  const { repo } = setup();
+  for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(repo, `file${i}.js`), `export const value${i} = ${i};\n`);
+  const store = storeOf(repo);
+  plain(repo, 'a1', 'prompt', T(1));
+  const size = () => fs.readdirSync(path.join(store, '.fp')).length;
+  assert.equal(size(), 20);
+  // a second and a third session fingerprint nothing again
+  plain(repo, 'a2', 'prompt', T(2));
+  plain(repo, 'a3', 'prompt', T(3));
+  assert.equal(size(), 20);
+  // one file changes: one new fingerprint, and the checkpoint names only that file
+  fs.writeFileSync(path.join(repo, 'file3.js'), 'export const value3 = 33;\n');
+  plain(repo, 'a1', 'stop', T(4));
+  assert.equal(size(), 21);
+  const second = JSON.parse(fs.readFileSync(path.join(store, 'a1', '000002.json'), 'utf8'));
+  assert.deepEqual([Object.keys(second.set), second.del, second.files], [['file3.js'], [], undefined]);
+  assert.ok(fs.statSync(path.join(store, 'a1', '000002.json')).size < 400);
+  // read back, it lists all 20 files with the new fingerprint for the one that changed
+  const [first, last] = loadCheckpoints(repo).get('a1');
+  assert.equal(Object.keys(last.files).length, 20);
+  assert.notEqual(last.files['file3.js'], first.files['file3.js']);
+  assert.equal(last.files['file4.js'], first.files['file4.js']);
+  // binary files are listed once as left out, not again in every later checkpoint
+  fs.writeFileSync(path.join(repo, 'photo.bin'), Buffer.from([1, 0, 2, 0]));
+  plain(repo, 'a1', 'prompt', T(5));
+  fs.writeFileSync(path.join(repo, 'file4.js'), 'export const value4 = 44;\n');
+  plain(repo, 'a1', 'stop', T(6));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(store, 'a1', '000003.json'), 'utf8')).set, { 'photo.bin': 'skip' });
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(store, 'a1', '000004.json'), 'utf8')).set), ['file4.js']);
+  // a fingerprint no checkpoint names any more is deleted once it is an hour old
+  fs.rmSync(path.join(store, 'a1'), { recursive: true });
+  pruneStore(store, Date.now() + 2 * 3600_000);
+  assert.equal(size(), 20);
 });
 
 test('copies: deleted after 30 days, purged on request, and an earlier plugin\'s home-folder copies are removed', async () => {
@@ -460,6 +499,17 @@ test('copies: deleted after 30 days, purged on request, and an earlier plugin\'s
   assert.equal(pruneStore(store, Date.now(), 'new'), 0);
   assert.equal(purgeCheckpoints(), 1);
   assert.equal(fs.existsSync(path.join(repo, '.git', 'didthework')), false);
+  assert.deepEqual(checkpointStats(), []);
+  // `dtw checkpoints purge` also deletes the readable copies in the home folder
+  plain(repo, 'again', 'stop', T(2));
+  const copies = ['files', 'office'].map((d) => path.join(process.env.DTW_HOME, 'live', d));
+  for (const d of copies) {
+    fs.mkdirSync(path.join(d, 'sess'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'sess', 'a'), 'text of a file');
+  }
+  const out = spawnSync(process.execPath, [new URL('../scripts/dtw.mjs', import.meta.url).pathname, 'checkpoints', 'purge'], { encoding: 'utf8', env: process.env });
+  assert.match(out.stdout, /in 1 repository, and .* from 2 sessions/);
+  for (const d of copies) assert.equal(fs.existsSync(d), false);
   assert.deepEqual(checkpointStats(), []);
   // `dtw checkpoints off` (config) stops the hook taking them
   const { handle } = await import('../scripts/hook.mjs');

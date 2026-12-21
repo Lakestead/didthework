@@ -77,7 +77,7 @@ import { attributeApp, addedTokens, typedInTime, wordCount, dropSlideHeads } fro
 import { flushLive, liveStats, liveEnabled, readLog, recordsForStamp, wireId, readConfigQuiet, sessionKey, checkChain } from './lib/live.mjs';
 import { dtwHome, apiBase, readConfig, writeConfig, checkHandle, request, keychainOn } from './lib/api.mjs';
 import { checkMark, cleanMark, refusal } from './lib/markcheck.mjs';
-import { pruneVersions, OFFICE_KEEP_DAYS } from './lib/codex.mjs';
+import { pruneVersions, versionsDir, OFFICE_KEEP_DAYS } from './lib/codex.mjs';
 import { snapDir, loadSnapshots } from './lib/officesnap.mjs';
 import { loadCheckpoints, checkpointRecords, handTouches, pruneCheckpoints, purgeCheckpoints, checkpointStats, CP_KEEP_DAYS } from './lib/checkpoint.mjs';
 import { gitRootFor } from './lib/filecopies.mjs';
@@ -1502,18 +1502,29 @@ async function sign(id, flags) {
 }
 
 // dtw checkpoints [on|off|purge]: the working-tree checkpoints (checkpoint.mjs). `off` stops the
-// hook taking them, `purge` deletes every copy in every repository on this computer.
+// hook taking them, `purge` deletes every fingerprint in every repository on this computer and
+// (decided by Karl Wirth, December 20, 2026) the readable copies in the home folder too: the
+// copies of files agents edited and the text of Office files.
 function checkpoints(sub) {
   const cfg = readConfig();
   if (sub === 'off' || sub === 'on') {
     if (!cfg) die('not registered. Run: dtw register <handle>');
     writeConfig({ ...cfg, checkpoints: sub === 'on' });
-    process.stdout.write(sub === 'on' ? 'Checkpoints on.\n' : 'Checkpoints off. Code you type between turns is credited to nobody from now on. Fingerprints already kept stay until they expire; delete them with: dtw checkpoints purge\n');
+    process.stdout.write(sub === 'on' ? 'Checkpoints on.\n' : 'Checkpoints off. Code you type between turns is credited to nobody from now on. Fingerprints already kept stay until they expire; delete them, and the copies of edited files, with: dtw checkpoints purge\n');
     return;
   }
   if (sub === 'purge') {
     const n = purgeCheckpoints();
-    process.stdout.write(`Deleted the checkpoint fingerprints in ${n} ${n === 1 ? 'repository' : 'repositories'}.\n`);
+    let copies = 0;
+    for (const dir of [versionsDir(), snapDir()]) {
+      try {
+        copies += fs.readdirSync(dir).length;
+      } catch {
+        // none kept
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    process.stdout.write(`Deleted the checkpoint fingerprints in ${n} ${n === 1 ? 'repository' : 'repositories'}, and the copies of edited files and Office file text from ${copies} ${copies === 1 ? 'session' : 'sessions'}. Work done before now gets no credit for hand edits in later stamps.\n`);
     return;
   }
   if (sub) die('usage: dtw checkpoints [on | off | purge]');
