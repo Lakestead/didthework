@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { canonText } from './text.mjs';
-import { loadSession, editedPath, wikiReadPath, parentSessionOf, shellTouch, relayPromptsFrom, RELAY_NEEDLES } from './transcript.mjs';
+import { loadSession, editedPath, wikiReadPath, parentSessionOf, shellTouch, relayPromptsFrom, RELAY_NEEDLES, RELAY_TOOLS } from './transcript.mjs';
 import { allRollouts, codexSessionsDir, isCodexRollout, readRolloutBytes, rolloutById, rolloutMayTouch } from './codex.mjs';
 import { allGrokSessions, grokSessionsDir, isGrokSession, grokSessionById, grokSiblings, grokMayTouch } from './grok.mjs';
 import { allAgySessions, agyBrainDir, isAgySession, agySessionById, agySiblings, agyMayTouch, agyParentOf } from './antigravity.mjs';
@@ -107,9 +107,47 @@ function candidatesAndRelays(needles, codex = {}) {
     }
   }
   if (!Number.isFinite(start)) return { cands, relayPrompts: new Set() };
-  // The relay markers are Claude Code tool calls, so only Claude Code transcripts can hold them.
-  const relayFiles = scan(all.filter((f) => !isCodexRollout(f) && !isGrokSession(f) && !isAgySession(f)), RELAY_NEEDLES, start - 3_600_000).flat();
-  return { cands, relayPrompts: relayPromptsFrom([...new Set(relayFiles)]) };
+  // A session of any host can start or prompt another (December 21, 2026): Claude Code
+  // transcripts are matched on the raw tool-call line, and Codex, Grok Build and Antigravity
+  // sessions are read with their own readers, which name an MCP call mcp__<server>__<tool>.
+  const claude = (f) => !isCodexRollout(f) && !isGrokSession(f) && !isAgySession(f);
+  const since = start - 3_600_000;
+  const relayFiles = scan(all.filter(claude), RELAY_NEEDLES, since).flat();
+  const otherFiles = scan(all.filter((f) => !claude(f)), OTHER_RELAY_NEEDLES, since, { minMtime: since }).flat();
+  return { cands, relayPrompts: relaysIn([...new Set([...relayFiles, ...otherFiles])]) };
+}
+
+// The prompts the sessions in `files` sent into other sessions, with who sent each
+// (relayPrompts.senders), for sessions of any host.
+export function relaysIn(files) {
+  const claude = (f) => !isCodexRollout(f) && !isGrokSession(f) && !isAgySession(f);
+  const set = relayPromptsFrom(files.filter(claude));
+  addOtherRelays(set, files.filter((f) => !claude(f)));
+  return set;
+}
+
+// Raw bytes that show a session-starting call in a Codex, Grok Build or Antigravity session.
+const OTHER_RELAY_NEEDLES = ['spawn_session', 'send_prompt', 'create_session', 'SendMessage'];
+function addOtherRelays(set, files) {
+  if (!set.senders) set.senders = new Map();
+  for (const f of files) {
+    let s;
+    try {
+      s = loadSession(f);
+    } catch {
+      continue;
+    }
+    const from = isAgySession(f) ? agyParentOf(f) : f;
+    for (const r of s.records) {
+      if (r.kind !== 'tool_use' || !RELAY_TOOLS.test(String(r.name || '').split('__').pop())) continue;
+      const p = r.input?.prompt ?? r.input?.message;
+      if (typeof p !== 'string' || !p.trim()) continue;
+      const k = canonText(p);
+      set.add(k);
+      if (!set.senders.has(k)) set.senders.set(k, new Set());
+      set.senders.get(k).add(from);
+    }
+  }
 }
 
 function sessionFilesFor(candidates) {
@@ -369,6 +407,31 @@ export function findRelatedSessions({ producing, names, paths, from, to, relayPr
     }
     for (const e of ents) if (e.endsWith('.jsonl') || isCodexRollout(e)) files.push(path.join(d, e));
   }
+  // Sessions of the other hosts in the same project (December 21, 2026): a person may think in
+  // Codex about work a Claude Code session wrote, or the other way round. Claude Code keeps a
+  // project's sessions in a folder named after its path; the others are matched on their working
+  // folder after loading.
+  const cwds = [...new Set(producing.map((s) => s.cwd).filter(Boolean).map(realish))];
+  const sameProject = (cwd) => {
+    if (!cwd) return false;
+    const c = realish(cwd);
+    return cwds.some((p) => c === p || c.startsWith(p + path.sep) || p.startsWith(c + path.sep));
+  };
+  for (const c of cwds) {
+    const d = path.join(projectsDir(), c.replace(/[^A-Za-z0-9-]/g, '-'));
+    if (dirs.includes(d)) continue;
+    try {
+      for (const e of fs.readdirSync(d)) if (e.endsWith('.jsonl')) files.push(path.join(d, e));
+    } catch {
+      // no Claude Code sessions in this folder
+    }
+  }
+  const otherHost = new Set();
+  for (const f of [...allRollouts(codexSessionsDir()), ...allGrokSessions(grokSessionsDir()), ...allAgySessions(agyBrainDir())]) {
+    if (files.includes(f)) continue;
+    files.push(f);
+    otherHost.add(f);
+  }
   const needles = [...new Set([...names, ...paths.map((p) => path.basename(p))])].map((n) => Buffer.from(jsonEnc(n)));
   const out = [];
   for (const f of files) {
@@ -381,6 +444,8 @@ export function findRelatedSessions({ producing, names, paths, from, to, relayPr
       continue;
     }
     const s = loadSession(f, { relayPrompts });
+    // Codex files its sessions by date, not by project, so its folder says nothing about the project.
+    if ((otherHost.has(f) || isCodexRollout(f)) && !sameProject(s.cwd) && !s.records.some((r) => sameProject(r.cwd))) continue;
     const pathSet = new Set(paths);
     const hits = s.records.filter((r) => {
       const t = r.t ? Date.parse(r.t) : NaN;
@@ -431,8 +496,7 @@ export function namesInText(text, n) {
 // an AI-written prompt, and the person's thinking is in the session that sent it. Each sender is
 // added as a related session, and its own sender in turn, up to `depth` levels.
 export function startingSessions(producing, relayPrompts, depth = 3) {
-  const senders = relayPrompts?.senders;
-  if (!senders?.size) return [];
+  const senders = relayPrompts?.senders || new Map();
   const have = new Set(producing.map((s) => s.file));
   const out = [];
   const keys = [...senders.keys()];
@@ -449,6 +513,16 @@ export function startingSessions(producing, relayPrompts, depth = 3) {
   for (let d = 0; d < depth && level.length; d++) {
     const next = [];
     for (const s of level) {
+      // A child agent the host started itself and that names its parent (Codex spawn_agent).
+      const parent = s.parentThread ? rolloutById(s.parentThread) : null;
+      if (parent && !have.has(parent) && fs.existsSync(parent)) {
+        have.add(parent);
+        const p = loadSession(parent, { relayPrompts });
+        const ts = p.records.map((x) => x.t).filter(Boolean);
+        const started = { ...p, role: 'related', startedBy: true, touches: 0, shellTouches: 0, firstTouch: ts[0], lastTouch: ts[ts.length - 1] };
+        out.push(started);
+        next.push(started);
+      }
       for (const r of s.records) {
         if (r.kind !== 'relay') continue;
         for (const f of sentBy(r.text)) {

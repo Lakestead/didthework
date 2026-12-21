@@ -281,7 +281,7 @@ export function loadSession(sessionFile, { relayPrompts = null } = {}) {
     const tb = b.t ? Date.parse(b.t) : 0;
     return ta - tb || a.seq - b.seq;
   });
-  return { file: sessionFile, cwd: main.cwd, sessionId: main.sessionId, records };
+  return { file: sessionFile, cwd: main.cwd, sessionId: main.sessionId, records, ...(main.parentThread ? { parentThread: main.parentThread } : {}) };
 }
 
 // What an AI Bash command does to `absPath` (rules in shell.mjs):

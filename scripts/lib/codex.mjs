@@ -309,6 +309,8 @@ export function parseCodexRollout(file, { sidechain = false, relayPrompts = null
   let cwd = null;
   let sessionId = null;
   let model = null;
+  // A child agent Codex started itself (spawn_agent) names its parent thread (December 21, 2026).
+  let parentThread = null;
   const modern = lines.some((r) => r.type === 'event_msg' && r.payload?.type === 'item_completed');
   const editResults = new Map(); // older rollouts: apply_patch call id -> its tool_result records
   const legacyEdit = (callId, recs) => {
@@ -322,6 +324,8 @@ export function parseCodexRollout(file, { sidechain = false, relayPrompts = null
       sessionId = sessionId || p.session_id || p.id || null;
       cwd = cwd || p.cwd || null;
       if (p.source && typeof p.source === 'object' && p.source.subagent) sidechain = true;
+      const pt = p.source?.subagent?.thread_spawn?.parent_thread_id;
+      if (typeof pt === 'string' && /^[0-9a-f-]{36}$/i.test(pt)) parentThread = pt;
       continue;
     }
     if (r.type === 'turn_context') {
@@ -407,6 +411,20 @@ export function parseCodexRollout(file, { sidechain = false, relayPrompts = null
       else out.push({ kind: 'tool_use', t, id: p.call_id, name: 'Bash', input: { command: cmd }, cwd: args.workdir || cwd, codex: true });
       continue;
     }
+    // A tool call that starts or prompts another session (Nimbalyst spawn_session, send_prompt,
+    // create_session), kept with the same name the newer McpToolCall items get, so the session
+    // that started another can be found whichever host it ran in.
+    if (r.type === 'response_item' && p.type === 'function_call' && /(spawn_session|send_prompt|create_session)$/.test(p.name || '')) {
+      let args = {};
+      try {
+        args = typeof p.arguments === 'string' ? JSON.parse(p.arguments) : p.arguments || {};
+      } catch {
+        args = {};
+      }
+      const ns = String(p.namespace || '').replace(/_+$/, '');
+      out.push({ kind: 'tool_use', t, id: p.call_id, name: p.name.startsWith('mcp__') || !ns ? p.name : `${ns}__${p.name}`, input: args && typeof args === 'object' ? args : {}, cwd, codex: true });
+      continue;
+    }
     if (r.type === 'response_item' && p.type === 'custom_tool_call' && p.name === 'apply_patch') {
       legacyEdit(p.call_id, editRecords(p.call_id, fromPatch(p.input, cwd), { t, cwd, sessionId }));
       continue;
@@ -427,7 +445,7 @@ export function parseCodexRollout(file, { sidechain = false, relayPrompts = null
     const m = path.basename(file).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl/);
     if (m) sessionId = m[1];
   }
-  return { file, cwd, sessionId, records: out };
+  return { file, cwd, sessionId, records: out, ...(parentThread ? { parentThread } : {}) };
 }
 
 // ---------- cheap prefilter ----------

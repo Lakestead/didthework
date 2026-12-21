@@ -80,3 +80,109 @@ test('started sessions: the session that sent the prompt is followed, and its ow
   assert.deepEqual(startingSessions([s], relays, 1).map((x) => x.sessionId), ['mid']);
   assert.deepEqual(startingSessions([s], new Set()), []);
 });
+
+// The same, when the session that started the work ran in Codex or Grok Build, and when Codex
+// started a child agent of its own.
+test('started sessions: a sender in Codex, Grok Build or Antigravity is found too, and a Codex child agent leads to its parent', async () => {
+  const { relaysIn } = await import('../scripts/lib/sessions.mjs');
+  const home = tmpdir('dtw-hosts');
+  const repo = tmpdir('dtw-hosts-repo');
+  process.env.DTW_CODEX_SESSIONS = path.join(home, 'codex');
+  process.env.DTW_GROK_SESSIONS = path.join(home, 'grok');
+  const day = path.join(process.env.DTW_CODEX_SESSIONS, '2026', '12', '01');
+  fs.mkdirSync(day, { recursive: true });
+  const cx = (t, type, payload) => JSON.stringify({ timestamp: t, type, payload });
+  const rollout = (id, lines) => {
+    const f = path.join(day, `rollout-2026-12-01T10-00-00-${id}.jsonl`);
+    fs.writeFileSync(f, lines.join('\n') + '\n');
+    return f;
+  };
+  const fromCodex = 'Port the second-reading rule to the Android reader, keeping long lines as they are, and report the misread cases you find.';
+  const fromCodexNew = 'Write the iPhone release notes from the changelog entries since 1.1, in the same voice as the last ones.';
+  const fromGrok = 'Measure how often the Windows reader misreads click in the twenty screens from the test set and list each case.';
+  const PARENT = '019db5be-e256-7a61-8bfc-09c454dd1595';
+  const CHILD = '019db5c0-9e83-76d0-9d86-1c8a77937e70';
+  // Codex, older rollout: the Nimbalyst call is a function_call with its arguments as a string
+  const codexSender = rollout(PARENT, [
+    cx(T(1), 'session_meta', { id: PARENT, cwd: repo, source: 'vscode' }),
+    cx(T(1), 'event_msg', { type: 'user_message', message: 'Plan the Android port and start a session for it.' }),
+    cx(T(1, 11), 'response_item', { type: 'function_call', name: 'spawn_session', namespace: 'mcp__nimbalyst_meta_agent', arguments: JSON.stringify({ title: 'Android port', prompt: fromCodex }), call_id: 'c1' }),
+  ]);
+  // Codex, newer rollout: the same call as an McpToolCall item
+  const codexNew = rollout('019db5be-0000-7000-8000-000000000002', [
+    cx(T(1), 'session_meta', { id: '019db5be-0000-7000-8000-000000000002', cwd: repo, source: 'vscode' }),
+    cx(T(1), 'event_msg', { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text: 'Get the release notes written.' }] } }),
+    cx(T(1, 11), 'event_msg', { type: 'item_completed', item: { type: 'McpToolCall', id: 'c2', server: 'nimbalyst-host', tool: 'send_prompt', arguments: { sessionId: 'x', prompt: fromCodexNew }, status: 'completed' } }),
+  ]);
+  // Grok Build: a deferred MCP tool called through use_tool
+  const gdir = path.join(process.env.DTW_GROK_SESSIONS, encodeURIComponent(repo), '01a27125-023f-7b53-844a-898d7ff132d1');
+  fs.mkdirSync(gdir, { recursive: true });
+  fs.writeFileSync(path.join(gdir, 'summary.json'), JSON.stringify({ info: { id: '01a27125-023f-7b53-844a-898d7ff132d1', cwd: repo } }));
+  const gl = (i, u) => JSON.stringify({ timestamp: 1796100000 + i, timestamp_us: (1796100000 + i) * 1e6, method: 'session/update', params: { sessionId: '01a27125-023f-7b53-844a-898d7ff132d1', update: u } });
+  const grokSender = path.join(gdir, 'updates.jsonl');
+  fs.writeFileSync(grokSender, [
+    gl(0, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Find out how often click is misread on Windows.' }, _meta: { promptIndex: 0 } }),
+    gl(1, { sessionUpdate: 'tool_call', toolCallId: 'g1', title: 'use_tool', rawInput: { tool_name: 'mcp__nimbalyst-host__spawn_session', tool_input: { prompt: fromGrok } }, _meta: { 'x.ai/tool': { name: 'use_tool' } } }),
+  ].join('\n') + '\n');
+  // Antigravity CLI: an MCP call through call_mcp_tool
+  process.env.DTW_AGY_HOME = path.join(home, 'agy');
+  const fromAgy = 'Draft the Mac help page for the Safe Mode rule, with the two screenshots from the test run on the T480.';
+  const adir = path.join(process.env.DTW_AGY_HOME, 'brain', '3f2b6c1e-8a4d-4f7e-9b1a-2c3d4e5f6a7b', '.system_generated', 'logs');
+  fs.mkdirSync(adir, { recursive: true });
+  const agySender = path.join(adir, 'transcript_full.jsonl');
+  fs.writeFileSync(agySender, [
+    { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nGet the Safe Mode help page drafted.\n</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', source: 'MODEL', model: 'gemini-test', tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'nimbalyst-host', ToolName: 'spawn_session', Arguments: { prompt: fromAgy } } }] },
+  ].map((x, i) => JSON.stringify({ step_index: i, status: 'DONE', created_at: `2026-12-01T10:00:0${i}Z`, ...x })).join('\n') + '\n');
+  const relays = relaysIn([codexSender, codexNew, grokSender, agySender]);
+  const proj = tmpdir('dtw-hosts-proj');
+  for (const [i, prompt, sender] of [[1, fromCodex, codexSender], [2, fromCodexNew, codexNew], [3, fromGrok, grokSender], [4, fromAgy, agySender]]) {
+    const child = loadSession(save(proj, `child${i}`, [user(`child${i}`, repo, T(2), `[13:50 · session: Planner (abcd1234)]\n${prompt}`)]), { relayPrompts: relays });
+    assert.equal(child.records.filter((r) => r.kind === 'person').length, 0, `prompt ${i} is not the person's`);
+    assert.deepEqual(startingSessions([child], relays).map((x) => x.file), [sender]);
+  }
+  // A child agent Codex started itself names its parent thread, with no prompt to match
+  const child = rollout(CHILD, [
+    cx(T(1, 12), 'session_meta', { id: CHILD, cwd: repo, source: { subagent: { thread_spawn: { parent_thread_id: PARENT, depth: 1, agent_role: 'explorer' } } } }),
+    cx(T(1, 12), 'event_msg', { type: 'user_message', message: 'Investigate the Android reader.' }),
+  ]);
+  const s = loadSession(child);
+  assert.equal(s.records.filter((r) => r.kind === 'person').length, 0);
+  const found = startingSessions([s], new Set());
+  assert.deepEqual(found.map((x) => x.file), [codexSender]);
+  assert.ok(found[0].records.some((r) => r.kind === 'person' && r.text.includes('Android port')));
+});
+
+test('related: a session in another host in the same project counts, one in another project does not', async () => {
+  const home = tmpdir('dtw-cross');
+  const repo = tmpdir('dtw-cross-repo');
+  const other = tmpdir('dtw-cross-other');
+  const plan = path.join(repo, 'plan.md');
+  fs.writeFileSync(plan, '# Plan\n');
+  process.env.DTW_CLAUDE_PROJECTS = path.join(home, 'claude');
+  process.env.DTW_CODEX_SESSIONS = path.join(home, 'codex');
+  process.env.DTW_GROK_SESSIONS = path.join(home, 'grok-none');
+  process.env.DTW_AGY_HOME = path.join(home, 'agy-none');
+  const day = path.join(process.env.DTW_CODEX_SESSIONS, '2026', '12', '02');
+  fs.mkdirSync(day, { recursive: true });
+  const cx = (t, type, payload) => JSON.stringify({ timestamp: t, type, payload });
+  const rollout = (id, cwd, text) => {
+    const f = path.join(day, `rollout-2026-12-02T10-00-00-${id}.jsonl`);
+    fs.writeFileSync(f, [cx(T(2), 'session_meta', { id, cwd, source: 'cli' }), cx(T(2, 11), 'event_msg', { type: 'user_message', message: text })].join('\n') + '\n');
+    return f;
+  };
+  const claudeDir = path.join(process.env.DTW_CLAUDE_PROJECTS, repo.replace(/[^A-Za-z0-9-]/g, '-'));
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const window = { from: Date.parse(T(1)), to: Date.parse(T(10)) };
+  // the work was written in Claude Code; the person thought about plan.md in Codex
+  const producing = [loadSession(save(claudeDir, 'writer', [user('writer', repo, T(3), 'write it'), tool('writer', repo, T(3, 11), 'w1', 'Write', { file_path: plan, content: '# Plan\nx\n' })]))];
+  rollout('019db5be-0000-7000-8000-00000000000a', repo, 'In plan.md the launch must come after the beta, not before.');
+  rollout('019db5be-0000-7000-8000-00000000000b', other, 'Rename plan.md in this other project.');
+  const found = findRelatedSessions({ producing, names: ['plan.md', plan], paths: [plan], ...window });
+  assert.deepEqual(found.map((s) => s.sessionId), ['019db5be-0000-7000-8000-00000000000a']);
+  // and the other way round: the work was written in Codex, the thinking was in Claude Code
+  const codexWriter = rollout('019db5be-0000-7000-8000-00000000000c', repo, 'write the plan');
+  save(claudeDir, 'thinker', [user('thinker', repo, T(2), 'For plan.md: launch after the beta.')]);
+  const back = findRelatedSessions({ producing: [loadSession(codexWriter)], names: ['plan.md', plan], paths: [plan], ...window });
+  assert.deepEqual(back.map((s) => s.sessionId).sort(), ['019db5be-0000-7000-8000-00000000000a', 'thinker']);
+});
