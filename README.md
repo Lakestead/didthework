@@ -80,7 +80,7 @@ git clone https://github.com/Lakestead/didthework-antigravity.git
 agy plugin install ./didthework-antigravity
 ```
 
-Remove it with `agy plugin uninstall didthework`. It was tested with `agy` 1.5.30.
+Remove it with `agy plugin uninstall didthework`. It was tested with `agy` 1.5.30 and 1.6.1.
 
 What differs from Claude Code:
 
