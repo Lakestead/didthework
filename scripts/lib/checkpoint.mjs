@@ -17,7 +17,7 @@
 // counts as an edit.
 // Before this, 0.25.0 to 0.27.0 kept a full copy of each changed file.
 //
-// Where: inside the repository's own git folder, <git common dir>/didthework/checkpoints/<session>/,
+// Where: inside the repository's own git folder, <git common dir>/didthework/checkpoints/<session>.jsonl,
 // mode 600, deleted CP_KEEP_DAYS days after the session's last checkpoint, and the oldest sessions
 // first when a repository's fingerprints pass CP_CAP_BYTES. $DTW_HOME/live/checkpoint-repos.json
 // lists the repositories that hold them, so `dtw checkpoints purge` can delete them all.
@@ -97,6 +97,78 @@ function writeJson(file, value) {
 }
 const CP_FILE = /^\d{6,}\.json(\.gz)?$/;
 
+// Each session's checkpoints are one file, <store>/<session>.jsonl (plugin 0.30.0, decided by Karl
+// Wirth, December 21, 2026), one line per checkpoint appended in order. A line that lists every
+// file is gzip-compressed and stored as {"z": base64}; a line of changes is plain JSON. A
+// checkpoint that could not be finished leaves {"n": N, "gap": true}, so the one after it is never
+// read as following the one before. Plugin 0.29.0 kept a folder per session with a file per
+// checkpoint; those are still read and deleted, never written.
+const SESSION_FILE = /^([A-Za-z0-9_-]{1,100})\.jsonl$/;
+const sessionFile = (store, sid) => path.join(store, `${sid}.jsonl`);
+function readSession(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try {
+      const o = JSON.parse(line);
+      out.push(typeof o?.z === 'string' ? JSON.parse(zlib.gunzipSync(Buffer.from(o.z, 'base64')).toString('utf8')) : o);
+    } catch {
+      out.push({ gap: true }); // a torn line: what follows cannot build on it
+    }
+  }
+  return out;
+}
+function encodeLine(cp) {
+  return `${cp.files ? JSON.stringify({ z: zlib.gzipSync(JSON.stringify(cp)).toString('base64') }) : JSON.stringify(cp)}\n`;
+}
+// A session's checkpoints as stored, oldest first, from either layout.
+function storedCheckpoints(store, name) {
+  const m = SESSION_FILE.exec(name);
+  if (m) return readSession(path.join(store, name));
+  let ents = [];
+  try {
+    ents = fs.readdirSync(path.join(store, name)).filter((e) => CP_FILE.test(e)).sort();
+  } catch {
+    return [];
+  }
+  return ents.map((e) => readJson(path.join(store, name, e), null) || { gap: true });
+}
+// The session id a store entry belongs to, or null.
+const sessionOf = (name) => SESSION_FILE.exec(name)?.[1] || (SAFE.test(name) ? name : null);
+// Expand stored changes into full file lists, in order. A gap, or a change record whose
+// predecessor is missing, yields null in its place.
+function expand(list) {
+  const out = [];
+  let prev = null;
+  for (const raw of list) {
+    const cp = raw && typeof raw === 'object' ? { ...raw } : null;
+    if (!cp || cp.gap || cp.v !== 4 || typeof cp.t !== 'string' || typeof cp.root !== 'string') {
+      prev = null;
+      out.push(null);
+      continue;
+    }
+    if (!cp.files) {
+      if (!prev || prev.n !== cp.n - 1) {
+        prev = null;
+        out.push(null);
+        continue;
+      }
+      cp.files = { ...prev.files, ...(cp.set && typeof cp.set === 'object' ? cp.set : {}) };
+      for (const rel of Array.isArray(cp.del) ? cp.del : []) delete cp.files[rel];
+    }
+    cp.files = cp.files && typeof cp.files === 'object' ? cp.files : {};
+    prev = cp;
+    out.push(cp);
+  }
+  return out;
+}
+
 // The working tree that holds `cwd` and the folder its checkpoints go in, or null outside a git
 // working tree.
 export function checkpointStore(cwd, timeout = 2500) {
@@ -128,6 +200,8 @@ function noteStore(store) {
 function dirSize(dir) {
   let n = 0;
   try {
+    const st = fs.statSync(dir);
+    if (st.isFile()) return st.size;
     for (const e of fs.readdirSync(dir)) n += fs.statSync(path.join(dir, e)).size;
   } catch {
     // gone
@@ -145,17 +219,8 @@ export function repoKey(store, { create = true } = {}) {
 }
 
 // The fingerprints a session's checkpoints name.
-function namedBy(dir, into) {
-  let ents = [];
-  try {
-    ents = fs.readdirSync(dir).filter((e) => CP_FILE.test(e));
-  } catch {
-    return;
-  }
-  for (const e of ents) {
-    const cp = readJson(path.join(dir, e), null);
-    for (const h of [...Object.values(cp?.files || {}), ...Object.values(cp?.set || {})]) into.add(h);
-  }
+function namedBy(store, name, into) {
+  for (const cp of storedCheckpoints(store, name)) for (const h of [...Object.values(cp?.files || {}), ...Object.values(cp?.set || {})]) into.add(h);
 }
 
 // One repository's fingerprints: sessions whose folder was last written more than CP_KEEP_DAYS
@@ -165,7 +230,7 @@ export function pruneStore(store, now = Date.now(), keep = '') {
   let removed = 0;
   let list = [];
   try {
-    list = fs.readdirSync(store).filter((n) => SAFE.test(n)).map((n) => ({ n, dir: path.join(store, n), m: fs.statSync(path.join(store, n)).mtimeMs }));
+    list = fs.readdirSync(store).filter((n) => sessionOf(n)).map((n) => ({ n, sid: sessionOf(n), dir: path.join(store, n), m: fs.statSync(path.join(store, n)).mtimeMs }));
   } catch {
     return 0;
   }
@@ -180,10 +245,10 @@ export function pruneStore(store, now = Date.now(), keep = '') {
   };
   const cutoff = now - CP_KEEP_DAYS * 86400_000;
   const live = [];
-  for (const s of list) (s.m < cutoff && s.n !== keep ? rm(s) : live.push(s));
+  for (const s of list) (s.m < cutoff && s.sid !== keep ? rm(s) : live.push(s));
   const sweep = () => {
     const named = new Set();
-    for (const s of live) if (!s.gone) namedBy(s.dir, named);
+    for (const s of live) if (!s.gone) namedBy(store, s.n, named);
     let ents = [];
     try {
       ents = fs.readdirSync(fpDir(store));
@@ -206,7 +271,7 @@ export function pruneStore(store, now = Date.now(), keep = '') {
   let cut = false;
   for (const s of live.sort((a, b) => a.m - b.m)) {
     if (total <= CP_CAP_BYTES) break;
-    if (s.n === keep) continue;
+    if (s.sid === keep) continue;
     rm(s);
     total -= s.size;
     cut = true;
@@ -262,7 +327,7 @@ export function checkpointStats() {
   return readRegistry().filter((s) => fs.existsSync(s)).map((store) => {
     let sessions = [];
     try {
-      sessions = fs.readdirSync(store).filter((n) => SAFE.test(n));
+      sessions = fs.readdirSync(store).filter((n) => sessionOf(n));
     } catch {
       // gone
     }
@@ -384,9 +449,11 @@ export function takeCheckpoint(input, now = Date.now(), { key = null, budgetMs =
     return null;
   }
   if (!fpKey) return null;
-  const dir = path.join(store, sid);
-  const indexFile = path.join(dir, 'index.json.gz');
-  const index = readJson(indexFile, { n: 0, last: null });
+  const file = sessionFile(store, sid);
+  const stored = readSession(file);
+  const expanded = expand(stored);
+  const lastFull = expanded[expanded.length - 1] || null;
+  const index = { n: stored.reduce((m, c) => Math.max(m, Number.isInteger(c?.n) ? c.n : 0), 0), last: lastFull && { head: lastFull.head, root: lastFull.root, files: lastFull.files, partial: !!lastFull.partial } };
   // What each file's fingerprint was when last read, for every session of this working tree.
   const statFile = path.join(store, `.stat-${crypto.createHash('sha256').update(root).digest('hex').slice(0, 16)}.json`);
   const seen = readJson(statFile, {});
@@ -397,7 +464,7 @@ export function takeCheckpoint(input, now = Date.now(), { key = null, budgetMs =
       // What was fingerprinted before the time ran out is kept, so the next checkpoint has less
       // to do and a large project gets its first full checkpoint after a few turns.
       saveWork();
-      if (fs.existsSync(dir)) writeJson(indexFile, { ...index, n: (index.n || 0) + 1, last: null });
+      if (fs.existsSync(file)) fs.appendFileSync(file, `${JSON.stringify({ n: (index.n || 0) + 1, gap: true })}\n`, { mode: 0o600 });
     } catch {
       // the transcript check at stamp time still applies
     }
@@ -504,12 +571,12 @@ export function takeCheckpoint(input, now = Date.now(), { key = null, budgetMs =
     cp = { ...rest, set, del };
   }
   try {
-    const fresh = !fs.existsSync(dir);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const fresh = !fs.existsSync(store);
+    fs.mkdirSync(store, { recursive: true, mode: 0o700 });
     if (fresh) noteStore(store);
     saveWork(false);
-    writeJson(path.join(dir, `${String(n).padStart(6, '0')}.json${cp.files ? '.gz' : ''}`), cp);
-    writeJson(indexFile, { n, last: { head, root, files, partial } });
+    // One write, so a line is never split between two checkpoints.
+    fs.appendFileSync(file, encodeLine(cp), { mode: 0o600 });
     // Old sessions of this repository are deleted about once a day.
     const mark = path.join(store, '.pruned');
     let due = true;
@@ -568,9 +635,9 @@ export function loadCheckpoints(root, fromMs = 0, { vouch = null } = {}) {
   } catch {
     return out;
   }
-  for (const sid of names) {
-    if (!SAFE.test(sid)) continue;
-    const dir = path.join(store, sid);
+  for (const name of names) {
+    const sid = sessionOf(name);
+    if (!sid) continue;
     let v = null;
     if (vouch) {
       try {
@@ -582,40 +649,21 @@ export function loadCheckpoints(root, fromMs = 0, { vouch = null } = {}) {
     }
     const key = repoKey(store, { create: false });
     if (!key) continue;
-    let ents;
     try {
-      if (fs.statSync(dir).mtimeMs < fromMs) continue;
-      ents = fs.readdirSync(dir).filter((e) => CP_FILE.test(e)).sort();
+      if (fs.statSync(path.join(store, name)).mtimeMs < fromMs) continue;
     } catch {
       continue;
     }
-    const list = [];
-    let prev = null;
-    for (const e of ents) {
-      const cp = readJson(path.join(dir, e), null);
-      if (!cp || cp.v !== 4 || typeof cp.t !== 'string' || typeof cp.root !== 'string') {
-        prev = null;
-        continue;
-      }
-      if (!cp.files) {
-        // Stored as changes: a gap in the numbering means the checkpoint it builds on is missing.
-        if (!prev || prev.n !== cp.n - 1) {
-          prev = null;
-          continue;
-        }
-        cp.files = { ...prev.files, ...(cp.set && typeof cp.set === 'object' ? cp.set : {}) };
-        for (const rel of Array.isArray(cp.del) ? cp.del : []) delete cp.files[rel];
-      }
-      cp.files = cp.files && typeof cp.files === 'object' ? cp.files : {};
-      if (v && !v.refs.has(manifestHash(v.key, cp))) {
-        prev = null;
-        continue;
-      }
+    const list = out.get(sid) || [];
+    for (const cp of expand(storedCheckpoints(store, name))) {
+      if (!cp) continue;
+      if (v && !v.refs.has(manifestHash(v.key, cp))) continue;
       cp.dir = fpDir(store);
       cp.key = key;
-      prev = cp;
       if (realish(cp.root) === want) list.push(cp);
     }
+    // A session that spans the upgrade has checkpoints in both layouts.
+    list.sort((x, y) => Date.parse(x.t) - Date.parse(y.t));
     if (list.length) out.set(sid, list);
   }
   return out;

@@ -368,7 +368,7 @@ test('doc in git: each round of hand edits is seen through the checkpoints', wit
   assert.ok(withCps.res.payload.measures.editing.person > 100, `both rounds: ${withCps.res.payload.measures.editing.person}`);
   assert.equal(withCps.res.unknown.editing, 0);
   assert.equal(withCps.edits.length, 2);
-  fs.rmSync(path.join(checkpointStore(ctx.work).store, SID), { recursive: true });
+  fs.rmSync(path.join(checkpointStore(ctx.work).store, `${SID}.jsonl`));
   const without = (await stamp(ctx.doc)).res.payload.measures.editing.person;
   assert.ok(without > 0 && without < 20, `net change only: ${without}`);
 }));

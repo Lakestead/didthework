@@ -13,6 +13,11 @@ import { tmpdir, chainedCheckpoint } from './helpers.mjs';
 import { prepare, computeRun } from '../scripts/dtw.mjs';
 import { takeCheckpoint, checkpointStore, legacyCheckpointDir, loadCheckpoints, pruneStore, pruneCheckpoints, purgeCheckpoints, checkpointStats, manifestHash, segmentsOf, CP_MAX_BYTES, CP_KEEP_DAYS } from '../scripts/lib/checkpoint.mjs';
 const storeOf = (repo) => checkpointStore(repo).store;
+// A session's checkpoints as stored: one line each in <store>/<session>.jsonl, a full list gzipped.
+const sessionLines = (store, sid) => fs.readFileSync(path.join(store, `${sid}.jsonl`), 'utf8').trim().split('\n').map((l) => {
+  const o = JSON.parse(l);
+  return typeof o.z === 'string' ? JSON.parse(zlib.gunzipSync(Buffer.from(o.z, 'base64')).toString('utf8')) : o;
+});
 
 process.env.DTW_GH = '0'; // never call the GitHub CLI from tests
 
@@ -89,14 +94,16 @@ test('hook: a checkpoint lists the changed files, copies each once and leaves se
   assert.deepEqual(Object.keys(a.files).filter((k) => a.files[k] !== 'skip').sort(), ['base.js', 'new.js']);
   assert.deepEqual([...a.skipped].sort(), ['.env', 'big.txt', 'pic.bin']);
   // the fingerprints are inside the repository's own git folder
-  const dir = path.join(storeOf(repo), 'h1');
+  const dir = path.join(storeOf(repo), 'h1.jsonl');
   assert.ok(dir.startsWith(path.join(fs.realpathSync(repo), '.git', 'didthework')) || dir.startsWith(path.join(repo, '.git', 'didthework')));
   // only a fingerprint is kept: 1 byte, then 12 bytes for each piece of a line, and no text of the file
   const fps = path.join(storeOf(repo), '.fp');
   const fpFile = path.join(fps, `f-${a.files['new.js']}`);
   assert.equal(fs.statSync(fpFile).size, 1 + 12 * AI.trimEnd().split('\n').flatMap(segmentsOf).length);
   assert.equal(fs.statSync(fpFile).mode & 0o777, 0o600);
-  for (const d of [dir, fps]) for (const e of fs.readdirSync(d)) assert.equal(fs.readFileSync(path.join(d, e), 'latin1').includes('return x + y'), false, `${e} holds no code`);
+  for (const e of fs.readdirSync(fps)) assert.equal(fs.readFileSync(path.join(fps, e), 'latin1').includes('return x + y'), false, `${e} holds no code`);
+  assert.equal(JSON.stringify(sessionLines(storeOf(repo), 'h1')).includes('return x + y'), false, 'the session file holds no code');
+  assert.deepEqual(fs.readdirSync(storeOf(repo)).filter((n) => !n.startsWith('.')), ['h1.jsonl'], 'one file for the session');
   assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).includes('didthework'), false, 'git does not see the copies');
   assert.equal(fs.readdirSync(fps).length, 2);
   // nothing changed: the next checkpoint only says so, and a deleted file is noted as gone
@@ -289,7 +296,7 @@ test('hook: a prompt and a stop each take a checkpoint when recording is on, and
   const call = (sid, ev) => handle(JSON.stringify({ session_id: sid, hook_event_name: ev, prompt: 'hello', last_assistant_message: 'done', cwd: repo }));
   // not registered: nothing is kept
   await call('k0', 'UserPromptSubmit');
-  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k0')), false);
+  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k0.jsonl')), false);
   fs.mkdirSync(process.env.DTW_HOME, { recursive: true });
   fs.writeFileSync(path.join(process.env.DTW_HOME, 'config.json'), JSON.stringify({ handle: 't', token: 'tok_aaaaaaaaaaaaaaaaaaaaaaaa' }));
   assert.equal(await call('k1', 'UserPromptSubmit'), 'recorded');
@@ -306,7 +313,7 @@ test('hook: a prompt and a stop each take a checkpoint when recording is on, and
   process.env.DTW_CHECKPOINTS = '0';
   await call('k2', 'UserPromptSubmit');
   delete process.env.DTW_CHECKPOINTS;
-  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k2')), false);
+  assert.equal(fs.existsSync(path.join(storeOf(repo), 'k2.jsonl')), false);
 });
 
 // ---------- plugin 0.28.0: the chain vouches for checkpoints, tighter rules, less kept ----------
@@ -347,10 +354,13 @@ test('chain: a checkpoint the live chain does not vouch for, or one changed afte
   {
     const { repo, projects } = setup();
     typedAfterAi(repo, 'v3').save(projects);
-    const f = path.join(storeOf(repo), 'v3', '000002.json');
-    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const f = path.join(storeOf(repo), 'v3.jsonl');
+    const lines = fs.readFileSync(f, 'utf8').trim().split('\n');
+    const j = JSON.parse(lines[1]);
+    assert.equal(j.n, 2);
     j.t = T(1, 5);
-    fs.writeFileSync(f, JSON.stringify(j));
+    lines[1] = JSON.stringify(j);
+    fs.writeFileSync(f, `${lines.join('\n')}\n`);
     commit(repo, T(2));
     assert.equal(typedBy(repo), 0);
   }
@@ -411,7 +421,9 @@ test('hook: a checkpoint that runs out of time is given up and leaves a hole in 
   const next = takeCheckpoint(input('Stop'), Date.parse(T(1, 2)));
   assert.equal(next.n, 3);
   assert.equal(next.same, undefined);
-  assert.ok(fs.existsSync(path.join(storeOf(repo), 't1', '000003.json.gz')), 'the checkpoint after a hole lists its files in full');
+  const lines = sessionLines(storeOf(repo), 't1');
+  assert.deepEqual(lines.map((l) => [l.n, !!l.gap]), [[1, false], [2, true], [3, false]]);
+  assert.ok(lines[2].files, 'the checkpoint after a hole lists its files in full');
   assert.deepEqual(loadCheckpoints(repo).get('t1').map((c) => c.n), [1, 3]);
 });
 
@@ -461,9 +473,9 @@ test('storage: a project\'s sessions share fingerprints, and a checkpoint record
   fs.writeFileSync(path.join(repo, 'file3.js'), 'export const value3 = 33;\n');
   plain(repo, 'a1', 'stop', T(4));
   assert.equal(size(), 21);
-  const second = JSON.parse(fs.readFileSync(path.join(store, 'a1', '000002.json'), 'utf8'));
+  const second = sessionLines(store, 'a1')[1];
   assert.deepEqual([Object.keys(second.set), second.del, second.files], [['file3.js'], [], undefined]);
-  assert.ok(fs.statSync(path.join(store, 'a1', '000002.json')).size < 400);
+  assert.ok(fs.readFileSync(path.join(store, 'a1.jsonl'), 'utf8').trim().split('\n')[1].length < 400);
   // read back, it lists all 20 files with the new fingerprint for the one that changed
   const [first, last] = loadCheckpoints(repo).get('a1');
   assert.equal(Object.keys(last.files).length, 20);
@@ -474,10 +486,17 @@ test('storage: a project\'s sessions share fingerprints, and a checkpoint record
   plain(repo, 'a1', 'prompt', T(5));
   fs.writeFileSync(path.join(repo, 'file4.js'), 'export const value4 = 44;\n');
   plain(repo, 'a1', 'stop', T(6));
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(store, 'a1', '000003.json'), 'utf8')).set, { 'photo.bin': 'skip' });
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(store, 'a1', '000004.json'), 'utf8')).set), ['file4.js']);
+  assert.deepEqual(sessionLines(store, 'a1')[2].set, { 'photo.bin': 'skip' });
+  assert.deepEqual(Object.keys(sessionLines(store, 'a1')[3].set), ['file4.js']);
+  // a session stored the 0.29.0 way, a folder with a file per checkpoint, is still read
+  const legacy = path.join(store, 'old1');
+  fs.mkdirSync(legacy);
+  sessionLines(store, 'a1').forEach((l, i) => fs.writeFileSync(path.join(legacy, `${String(i + 1).padStart(6, '0')}.json${l.files ? '.gz' : ''}`), l.files ? zlib.gzipSync(JSON.stringify(l)) : JSON.stringify(l)));
+  assert.deepEqual(loadCheckpoints(repo).get('old1').map((c) => Object.keys(c.files).length), loadCheckpoints(repo).get('a1').map((c) => Object.keys(c.files).length));
+  assert.equal(checkpointStats()[0].sessions, 4);
   // a fingerprint no checkpoint names any more is deleted once it is an hour old
-  fs.rmSync(path.join(store, 'a1'), { recursive: true });
+  fs.rmSync(path.join(store, 'a1.jsonl'));
+  fs.rmSync(legacy, { recursive: true });
   pruneStore(store, Date.now() + 2 * 3600_000);
   assert.equal(size(), 20);
 });
@@ -489,11 +508,11 @@ test('copies: deleted after 30 days, purged on request, and an earlier plugin\'s
   plain(repo, 'new', 'stop', T(1));
   const store = storeOf(repo);
   const longAgo = new Date(Date.now() - (CP_KEEP_DAYS + 1) * 86400_000);
-  fs.utimesSync(path.join(store, 'old'), longAgo, longAgo);
+  fs.utimesSync(path.join(store, 'old.jsonl'), longAgo, longAgo);
   assert.equal(checkpointStats()[0].sessions, 2);
   fs.mkdirSync(path.join(legacyCheckpointDir(), 'sess'), { recursive: true });
   assert.equal(pruneCheckpoints(), 1);
-  assert.deepEqual(fs.readdirSync(store).filter((n) => !n.startsWith('.')), ['new']);
+  assert.deepEqual(fs.readdirSync(store).filter((n) => !n.startsWith('.')), ['new.jsonl']);
   assert.equal(fs.existsSync(legacyCheckpointDir()), false);
   // the size cap removes the oldest sessions first and never the one being written
   assert.equal(pruneStore(store, Date.now(), 'new'), 0);

@@ -1,6 +1,6 @@
 {
   "name": "didthework",
-  "version": "0.29.0",
+  "version": "0.30.0",
   "description": "Scores your contribution to each doc or commit you make with AI and attaches a short public score line linking to didthework.com. Conversation text stays on your machine.",
   "author": { "name": "Lakestead" },
   "homepage": "https://didthework.com",
